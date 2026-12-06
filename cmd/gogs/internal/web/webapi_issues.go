@@ -23,6 +23,14 @@ type repoIssue struct {
 	// last changed.
 	IsUnread  bool                `json:"isUnread"`
 	Milestone *repoIssueMilestone `json:"milestone,omitempty"`
+
+	// Blockers are the direct prerequisites of the issue.
+	Blockers []issueDependencyView `json:"blockers"`
+	// BlockedByOpen reports whether at least one direct blocker is open.
+	BlockedByOpen bool `json:"blockedByOpen"`
+	// BlockingWarning reports a closed issue whose direct blocker is open
+	// again, so the list keeps the closed state and shows the warning.
+	BlockingWarning bool `json:"blockingWarning"`
 }
 
 type repoIssueAssignee struct {
@@ -145,6 +153,16 @@ func listRepoIssues(c flamego.Context, logger *logx.Logger, viewer *database.Use
 		}
 	}
 
+	issueIDs := make([]int64, 0, len(issues))
+	for _, issue := range issues {
+		issueIDs = append(issueIDs, issue.ID)
+	}
+	blockersByIssue, err := database.Handle.IssueDependencies().ListDirectBlockersForIssues(ctx, issueIDs)
+	if err != nil {
+		logger.Error("Failed to list issue blockers", "repoID", repo.ID, "error", err)
+		return http.StatusInternalServerError, nil, errors.Wrap(err, "list issue blockers")
+	}
+
 	items := make([]repoIssue, 0, len(issues))
 	for _, issue := range issues {
 		item := repoIssue{
@@ -158,7 +176,15 @@ func listRepoIssues(c flamego.Context, logger *logx.Logger, viewer *database.Use
 				Poster:       dashboardIssueUser{Name: issue.Poster.Name, AvatarURL: issue.Poster.AvatarURLPath()},
 				CreatedAt:    issue.Created.UTC(),
 			},
+			Blockers: toIssueDependencyViews(blockersByIssue[issue.ID]),
 		}
+		for _, blocker := range blockersByIssue[issue.ID] {
+			if !blocker.IsClosed {
+				item.BlockedByOpen = true
+				break
+			}
+		}
+		item.BlockingWarning = issue.IsClosed && item.BlockedByOpen
 		for _, label := range issue.Labels {
 			item.Labels = append(item.Labels, toIssueLabel(label))
 		}

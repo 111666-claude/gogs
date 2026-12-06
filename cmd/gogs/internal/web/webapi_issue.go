@@ -306,6 +306,9 @@ type repoIssueView struct {
 	// and the state of the issue.
 	ViewerCanEdit  bool `json:"viewerCanEdit"`
 	ViewerCanWrite bool `json:"viewerCanWrite"`
+
+	// Dependencies are the "blocked by" relations and the derived warning.
+	Dependencies *issueDependencySummary `json:"dependencies"`
 }
 
 func getRepoIssue(c flamego.Context, logger *logx.Logger, viewer *database.User, repoCtx *repoContext, issue *database.Issue) (statusCode int, resp *repoIssueView, err error) {
@@ -410,6 +413,11 @@ func toRepoIssueView(ctx context.Context, logger *logx.Logger, viewer *database.
 	resp.Participants = make([]issueUser, 0, len(participants))
 	for _, u := range participants {
 		resp.Participants = append(resp.Participants, toIssueUser(u))
+	}
+
+	resp.Dependencies, err = loadIssueDependencySummary(ctx, issue)
+	if err != nil {
+		return nil, errors.Wrap(err, "load issue dependencies")
 	}
 
 	if resp.ViewerCanWrite {
@@ -518,6 +526,13 @@ func setRepoIssueClosed(c flamego.Context, logger *logx.Logger, l i18n.Locale, v
 		}
 	}
 	if err = database.Handle.Issues().ChangeStatus(c.Request().Context(), logger, viewer, repoCtx.Repo, issue, closed); err != nil {
+		var blocked database.ErrIssueBlocked
+		if errors.As(err, &blocked) {
+			return http.StatusConflict, repoIssueBlockedResponse{
+				Error:    err.Error(),
+				Blockers: toIssueDependencyViews(blocked.Blockers),
+			}, nil
+		}
 		logger.Error("Failed to change issue state", "issueID", issue.ID, "error", err)
 		return http.StatusInternalServerError, nil, errors.Wrap(err, "change state")
 	}

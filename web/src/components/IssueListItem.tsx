@@ -1,5 +1,12 @@
 import { Link } from "@tanstack/react-router";
-import { CircleCheck, CircleDot, GitPullRequest, GitPullRequestClosed, MessageSquare } from "lucide-react";
+import {
+  CircleCheck,
+  CircleDot,
+  GitPullRequest,
+  GitPullRequestClosed,
+  MessageSquare,
+  TriangleAlert,
+} from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -94,8 +101,29 @@ export function IssueListItem({
           })}
         </p>
         <p className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-(--color-muted-foreground)">
-          <span>
-            #{issue.index} <OpenedBy issue={issue} />
+          <span className="inline-flex items-center gap-1">
+            {issue.blockingWarning || issue.blockedByOpen ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex items-center text-(--color-warning)">
+                    <TriangleAlert className="size-3.5" aria-hidden />
+                    <span className="sr-only">
+                      {issue.blockingWarning
+                        ? t("repo.issues.blockers.warning_closed")
+                        : t("repo.issues.blockers.blocked_open")}
+                    </span>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {issue.blockingWarning
+                    ? t("repo.issues.blockers.warning_closed")
+                    : t("repo.issues.blockers.blocked_open")}
+                </TooltipContent>
+              </Tooltip>
+            ) : null}
+            <span>
+              #{issue.index} <OpenedBy issue={issue} />
+            </span>
           </span>
           {meta}
         </p>

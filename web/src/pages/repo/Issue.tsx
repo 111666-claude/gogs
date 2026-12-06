@@ -5,6 +5,7 @@ import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "rea
 import { useTranslation } from "react-i18next";
 
 import { ConfirmButton } from "@/components/ConfirmButton";
+import { IssueBlockersSection, IssueBlockingBanner } from "@/components/IssueBlockers";
 import { AttachFilesButton, IssueMeta, MarkdownEditor, SidebarSection } from "@/components/IssueForm";
 import { OpenedBy } from "@/components/IssueListItem";
 import { Markdown } from "@/components/Markdown";
@@ -77,6 +78,7 @@ export function RepoIssue({ owner, name, data }: { owner: string; name: string; 
             }
           />
         </div>
+        <IssueBlockingBanner issueRef={ref} data={data} />
         <IssueConversation issueRef={ref} data={data} className="mt-6" />
       </main>
     </div>
@@ -791,6 +793,7 @@ function IssueSidebar({ issueRef, data }: { issueRef: IssueRef; data: RepoIssueD
       onMilestone={milestone.mutateAsync}
       onAssignee={assignee.mutateAsync}
     >
+      {issueRef.kind === "issues" ? <IssueBlockersSection issueRef={issueRef} data={data} /> : null}
       <SidebarSection title={t("repo.issues.num_participants", { count: data.participants.length })}>
         <ul className="flex flex-wrap gap-1">
           {data.participants.map((u) => (

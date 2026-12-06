@@ -196,6 +196,10 @@ export interface DashboardIssue {
   poster: { name: string; avatarURL: string };
   assignee?: { name: string; avatarURL: string };
   createdAt: string;
+  // Blocking relation markers, sent by repository issue lists.
+  blockers?: { index: number; title: string; isClosed: boolean }[];
+  blockedByOpen?: boolean;
+  blockingWarning?: boolean;
 }
 
 export interface DashboardIssuesData extends DashboardContextData {

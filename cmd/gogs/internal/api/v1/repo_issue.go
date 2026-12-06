@@ -125,7 +125,7 @@ func createIssue(c *apiContext, form createIssueRequest) {
 
 	if form.Closed {
 		if err := database.Handle.Issues().ChangeStatus(c.Request().Context(), c.Logger, c.User, c.Repo.Repository, issue, true); err != nil {
-			c.Error(err, "change status to closed")
+			respondIssueStatusError(c, err, "change status to closed")
 			return
 		}
 	}
@@ -215,7 +215,7 @@ func editIssue(c *apiContext, form editIssueRequest) {
 	}
 	if form.State != nil {
 		if err = database.Handle.Issues().ChangeStatus(ctx, c.Logger, c.User, c.Repo.Repository, issue, v1types.IssueStateClosed == v1types.IssueStateType(*form.State)); err != nil {
-			c.Error(err, "change status")
+			respondIssueStatusError(c, err, "change status")
 			return
 		}
 	}

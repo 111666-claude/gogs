@@ -1006,6 +1006,18 @@ func (s *IssuesStore) changeStatus(ctx context.Context, logger *logx.Logger, doe
 	if issue.IsClosed == isClosed {
 		return nil
 	}
+	if isClosed {
+		// Re-verify every transitive prerequisite inside the transaction that
+		// closes the issue, locking the prerequisite rows so a concurrent
+		// close of one commits first or waits here.
+		openBlockers, err := newIssueDependenciesStore(s.db).OpenBlockersForClose(ctx, issue)
+		if err != nil {
+			return errors.Wrap(err, "check blocking issues")
+		}
+		if len(openBlockers) > 0 {
+			return ErrIssueBlocked{IssueIndex: issue.Index, Blockers: openBlockers}
+		}
+	}
 	if err := s.setStatus(ctx, issue, isClosed); err != nil {
 		return err
 	}

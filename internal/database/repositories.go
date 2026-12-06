@@ -1873,6 +1873,7 @@ func (s *RepositoriesStore) Delete(ctx context.Context, logger *logx.Logger, own
 			"star",
 			"mirror",
 			"issue_user",
+			"issue_dependency",
 			"release",
 			"collaboration",
 			"protect_branch",

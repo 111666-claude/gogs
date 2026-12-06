@@ -347,6 +347,11 @@ func RegisterRoutes(f *flamego.Flame) {
 								Delete(clearIssueLabels)
 							f.Delete("/{id}", deleteIssueLabel)
 						}, reqRepoWriter())
+						f.Group("/blockers", func() {
+							f.Get("", listIssueBlockers)
+							f.Post("", reqRepoWriter(), bind(addIssueBlockerRequest{}), addIssueBlocker)
+							f.Delete("/{blocker_index}", reqRepoWriter(), deleteIssueBlocker)
+						})
 					})
 				}, mustEnableIssues)
 

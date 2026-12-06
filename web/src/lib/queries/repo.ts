@@ -577,6 +577,35 @@ export function deleteRepoMilestone(owner: string, name: string, id: number) {
 export interface RepoIssue extends DashboardIssue {
   isUnread: boolean;
   milestone?: { id: number; name: string };
+  // blockers are the direct prerequisites of the list item.
+  blockers?: IssueDependency[];
+  // blockedByOpen marks a list item with at least one open direct blocker.
+  blockedByOpen?: boolean;
+  // blockingWarning marks a closed list item whose direct blocker reopened.
+  blockingWarning?: boolean;
+}
+
+// IssueDependency is another issue of the same repository related to the
+// issue of the page.
+export interface IssueDependency {
+  index: number;
+  title: string;
+  isClosed: boolean;
+}
+
+// IssueDependencySummary is the relation section of an issue detail.
+export interface IssueDependencySummary {
+  // blockedBy are the direct prerequisites the issue is blocked by.
+  blockedBy: IssueDependency[];
+  // blocks are the issues directly blocked by this issue.
+  blocks: IssueDependency[];
+  // openPrerequisites are the open issues in the transitive blocker closure.
+  openPrerequisites: IssueDependency[];
+  // blockingWarning is true for a closed issue with an open transitive
+  // prerequisite, e.g., after a blocker was reopened.
+  blockingWarning: boolean;
+  // blocked is true for an open issue with an open transitive prerequisite.
+  blocked: boolean;
 }
 
 export interface RepoIssuesData {
@@ -690,6 +719,8 @@ export interface RepoIssueData extends IssueMetaOptions {
   attachment?: IssueAttachmentSettings;
   viewerCanEdit: boolean;
   viewerCanWrite: boolean;
+  // dependencies are the "blocked by" relations and the derived warning.
+  dependencies?: IssueDependencySummary;
 }
 
 export function fetchRepoIssue(owner: string, name: string, index: number) {
@@ -829,6 +860,19 @@ export function setRepoIssueMilestone(issue: IssueRef, id: number) {
 // setRepoIssueAssignee sets the assignee of the issue, or clears it with 0.
 export function setRepoIssueAssignee(issue: IssueRef, id: number) {
   return submit<void>("PUT", issueURL(issue, "/assignee"), { id });
+}
+
+// addRepoIssueBlocker adds a "blocked by" relation to the issue with the
+// given number of the same repository. The server rejects self references,
+// cycles and unknown or cross-repository numbers.
+export function addRepoIssueBlocker(issue: IssueRef, blockerIndex: number) {
+  return submit<IssueDependency>("POST", issueURL(issue, "/blockers"), { blockerIndex });
+}
+
+// removeRepoIssueBlocker removes the relation to the blocker issue with the
+// given number.
+export function removeRepoIssueBlocker(issue: IssueRef, blockerIndex: number) {
+  return send("DELETE", issueURL(issue, `/blockers/${blockerIndex}`));
 }
 
 export interface RepoPullInfo {

@@ -29,7 +29,7 @@ var Tables = []any{
 	new(EmailAddress),
 	new(Follow),
 	new(HookTask),
-	new(Issue), new(IssueLabel), new(IssueUser),
+	new(Issue), new(IssueDependency), new(IssueLabel), new(IssueUser),
 	new(Label), new(LFSObject), new(LoginSource),
 	new(Milestone), new(Mirror),
 	new(Notice),
@@ -240,6 +240,10 @@ func (db *DB) HookTasks() *HookTasksStore {
 
 func (db *DB) Issues() *IssuesStore {
 	return newIssuesStore(db.db)
+}
+
+func (db *DB) IssueDependencies() *IssueDependenciesStore {
+	return newIssueDependenciesStore(db.db)
 }
 
 func (db *DB) Labels() *LabelsStore {

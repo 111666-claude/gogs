@@ -305,6 +305,7 @@ func mountWebAPIRoutes(f *flamego.Flame) {
 			f.Delete("/watchers/{username}", deleteRepoWatcher)
 			f.Get("/issues", getRepoIssues)
 			f.Get("/issues/{index}", withRepoIssues, withRepoIssue, getRepoIssue)
+			f.Get("/issues/{index}/blockers", withRepoIssues, withRepoIssue, getRepoIssueBlockers)
 			f.Group("/pulls/{index}", func() {
 				f.Get("", getRepoPull)
 				f.Get("/commits", getRepoPullCommits)
@@ -495,6 +496,9 @@ func mountWebAPIRoutes(f *flamego.Flame) {
 			}, withRepoWriter)
 		}
 		f.Group("/issues/{index}", issueChanges, withRepoIssues, withRepoIssue)
+		f.Delete("/issues/{index}", withRepoIssues, withRepoIssue, deleteRepoIssue)
+		f.Post("/issues/{index}/blockers", withRepoIssues, withRepoIssue, withRepoWriter, bindJSON(repoIssueBlockerRequest{}), postRepoIssueBlocker)
+		f.Delete("/issues/{index}/blockers/{blockerIndex}", withRepoIssues, withRepoIssue, withRepoWriter, deleteRepoIssueBlocker)
 		f.Group("/pulls", func() {
 			f.Get("/new/{range: **}", getRepoNewPull)
 			f.Post("", bindJSON(repoNewPullRequest{}), postRepoPull)

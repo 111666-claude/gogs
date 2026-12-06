@@ -405,6 +405,11 @@ func (s *ActionsStore) updateCommitReferencesToIssues(ctx context.Context, logge
 			}
 
 			if err = issues.ChangeStatus(ctx, logger, doer, repo, issue, true); err != nil {
+				// A blocked issue stays open by design; the commit still closes
+				// the other referenced issues.
+				if IsErrIssueBlocked(err) {
+					continue
+				}
 				return err
 			}
 		}

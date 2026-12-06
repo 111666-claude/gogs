@@ -219,6 +219,25 @@ Indexes:
 	"UQE_issue_repo_index" UNIQUE (repo_id, index)
 ```
 
+# Table "issue_dependency"
+
+```
+    Field    |    Column    |   PostgreSQL    |         MySQL         |        SQLite3        
+-------------+--------------+-----------------+-----------------------+-----------------------
+ ID          | id           | BIGSERIAL       | BIGINT AUTO_INCREMENT | INTEGER AUTOINCREMENT 
+ RepoID      | repo_id      | BIGINT NOT NULL | BIGINT NOT NULL       | INTEGER NOT NULL      
+ IssueID     | issue_id     | BIGINT NOT NULL | BIGINT NOT NULL       | INTEGER NOT NULL      
+ BlockerID   | blocker_id   | BIGINT NOT NULL | BIGINT NOT NULL       | INTEGER NOT NULL      
+ CreatedUnix | created_unix | BIGINT          | BIGINT                | INTEGER               
+
+Primary keys: id
+Indexes: 
+	"IDX_issue_dependency_blocker_id" (blocker_id)
+	"IDX_issue_dependency_issue_id" (issue_id)
+	"IDX_issue_dependency_repo_id" (repo_id)
+	"UQE_issue_dependency_pair" UNIQUE (issue_id, blocker_id)
+```
+
 # Table "issue_label"
 
 ```
