@@ -37,6 +37,17 @@ var (
 	// sessions reads the sessions the server under test stores in files.
 	sessions session.Store
 	logger   = logx.NewNoopLogger()
+
+	// serverBinary and serverConfigPath are the binary and configuration the
+	// main server under test runs with, so a test can restart it.
+	serverBinary     string
+	serverConfigPath string
+	serverLogPath    string
+	serverSpansURL   string
+
+	// stopCurrentMainServer stops the currently running main server. It is
+	// swapped whenever a test restarts the server.
+	stopCurrentMainServer func()
 )
 
 // TestMain builds Gogs, starts it with a configuration that only the tests use,
@@ -127,11 +138,16 @@ func run(m *testing.M, dir string) (int, error) {
 	// Matches the external URL, so URLs the server builds are the ones the tests
 	// request.
 	serverURL = fmt.Sprintf("http://localhost:%d", port)
-	stopServer, err := startServer(binary, configPath, serverURL, filepath.Join(dir, "server.log"), spans.url)
+	serverBinary = binary
+	serverConfigPath = configPath
+	serverLogPath = filepath.Join(dir, "server.log")
+	serverSpansURL = spans.url
+	stopMainServer, err := startServer(binary, configPath, serverURL, serverLogPath, spans.url)
 	if err != nil {
 		return 0, err
 	}
-	defer stopServer()
+	stopCurrentMainServer = stopMainServer
+	defer func() { stopCurrentMainServer() }()
 
 	// The server with FORCE_PRIVATE shares the database and the repositories, so
 	// tests seed data once and call either server. It starts after the first one
@@ -174,7 +190,7 @@ func run(m *testing.M, dir string) (int, error) {
 		return 0, errors.Wrap(err, "create session store")
 	}
 	code := m.Run()
-	stopServer()
+	stopCurrentMainServer()
 	stopForcePrivateServer()
 	// Only a full run is held to covering every route. A run of some tests,
 	// e.g., with -run, lists the routes left for information.

@@ -1,2 +1,2 @@
-{"ID":1,"RepoID":1,"Interval":8,"EnablePrune":true,"LastSyncUnix":1588568886,"NextSyncUnix":1588597686}
-{"ID":2,"RepoID":2,"Interval":24,"EnablePrune":false,"LastSyncUnix":1588568886,"NextSyncUnix":1588655286}
+{"ID":1,"RepoID":1,"Interval":8,"EnablePrune":true,"LastSyncUnix":1588568886,"NextSyncUnix":1588597686,"ConsecutiveFailures":0,"LastError":"","LastSuccessfulSyncUnix":0}
+{"ID":2,"RepoID":2,"Interval":24,"EnablePrune":false,"LastSyncUnix":1588568886,"NextSyncUnix":1588655286,"ConsecutiveFailures":0,"LastError":"","LastSuccessfulSyncUnix":0}

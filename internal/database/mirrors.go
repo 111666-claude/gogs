@@ -12,15 +12,23 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"unknwon.dev/ini/v2"
 	"unknwon.dev/x/logx"
 
 	"gogs.io/gogs/internal/conf"
 	"gogs.io/gogs/internal/git"
+	"gogs.io/gogs/internal/lazyregexp"
 	"gogs.io/gogs/internal/netx"
 	"gogs.io/gogs/internal/sync"
 )
+
+// mirrorSyncFailureThreshold is the number of consecutive failed syncs after
+// which a mirror is synced on a backoff schedule instead of its interval.
+const mirrorSyncFailureThreshold = 2
+
+// mirrorMaxBackoffInterval caps how long a mirror that keeps failing waits
+// between sync attempts.
+const mirrorMaxBackoffInterval = 24 * time.Hour
 
 var MirrorQueue = sync.NewUniqueQueue(1000)
 
@@ -39,6 +47,26 @@ func (err MirrorNotExist) Error() string {
 	return fmt.Sprintf("mirror does not exist [repo_id: %d]", err.RepoID)
 }
 
+// MirrorSyncError is the category of a mirror sync failure that is safe to
+// show to anyone who can see the repository. It never carries the source
+// address, credentials or network details of the failure.
+type MirrorSyncError string
+
+const (
+	// MirrorSyncErrorBlockedLocalAddress means the source URL resolves to a
+	// blocked local address.
+	MirrorSyncErrorBlockedLocalAddress MirrorSyncError = "blocked_local_address"
+	// MirrorSyncErrorUnreachable means the source URL could not be reached.
+	MirrorSyncErrorUnreachable MirrorSyncError = "unreachable"
+	// MirrorSyncErrorAuth means the source rejected the credentials of the
+	// mirror.
+	MirrorSyncErrorAuth MirrorSyncError = "auth"
+	// MirrorSyncErrorNotFound means the source no longer hosts the repository.
+	MirrorSyncErrorNotFound MirrorSyncError = "not_found"
+	// MirrorSyncErrorFailed means the sync failed for another reason.
+	MirrorSyncErrorFailed MirrorSyncError = "failed"
+)
+
 // Mirror represents mirror information of a repository.
 type Mirror struct {
 	ID          int64
@@ -52,6 +80,17 @@ type Mirror struct {
 	LastSyncUnix int64     `gorm:"column:updated_unix"`
 	NextSync     time.Time `json:"-" gorm:"-"`
 	NextSyncUnix int64     `gorm:"column:next_update_unix"`
+
+	// ConsecutiveFailures counts the sync attempts that failed since the last
+	// successful one. A successful sync resets it to zero.
+	ConsecutiveFailures int `gorm:"not null;default:0"`
+	// LastError is the category of the most recent failed sync, empty when the
+	// last sync succeeded or the mirror never synced. It holds no details that
+	// could expose the source address or its credentials.
+	LastError string `gorm:"not null;default:''"`
+	// LastSuccessfulSync is the time of the most recent successful sync.
+	LastSuccessfulSync     time.Time `json:"-" gorm:"-"`
+	LastSuccessfulSyncUnix int64     `gorm:"not null;default:0"`
 
 	address string
 }
@@ -75,6 +114,9 @@ func (m *Mirror) BeforeUpdate(_ *gorm.DB) error {
 func (m *Mirror) AfterFind(_ *gorm.DB) error {
 	m.LastSync = time.Unix(m.LastSyncUnix, 0).Local()
 	m.NextSync = time.Unix(m.NextSyncUnix, 0).Local()
+	if m.LastSuccessfulSyncUnix > 0 {
+		m.LastSuccessfulSync = time.Unix(m.LastSuccessfulSyncUnix, 0).Local()
+	}
 	return nil
 }
 
@@ -225,9 +267,17 @@ func (s *MirrorsStore) Update(ctx context.Context, m *Mirror) error {
 
 // DeleteByRepoID deletes the mirror of the repository with given ID, which
 // makes it a regular repository. Deleting a mirror that does not exist is not
-// an error.
+// an error. A sync of the mirror still waiting in the queue is dropped, so a
+// deleted mirror can never sync again.
 func (s *MirrorsStore) DeleteByRepoID(ctx context.Context, repoID int64) error {
-	return s.db.WithContext(ctx).Where("repo_id = ?", repoID).Delete(new(Mirror)).Error
+	if err := s.db.WithContext(ctx).Where("repo_id = ?", repoID).Delete(new(Mirror)).Error; err != nil {
+		return err
+	}
+	repoIDStr := strconv.FormatInt(repoID, 10)
+	MirrorQueue.Purge(func(id string) bool {
+		return id != repoIDStr
+	})
+	return nil
 }
 
 // listDueRepoIDs returns the IDs of the repositories whose mirrors are due to
@@ -267,33 +317,65 @@ func (s *MirrorsStore) listDueRepoIDs(ctx context.Context, logger *logx.Logger, 
 	return dueRepoIDs, nil
 }
 
-// scheduleNextSync sets the next sync of the mirror of the repository with
-// given ID to one interval after given time. Only that column is written, so
-// settings saved while the mirror synced are kept. When the interval changed
-// since it was read, the save that changed it already set the next sync.
-func (s *MirrorsStore) scheduleNextSync(ctx context.Context, repoID int64, after time.Time) error {
+// backoffInterval returns how long a mirror with given interval waits after
+// its consecutiveFailure-th failed sync. Below the threshold the mirror keeps
+// its regular interval. Once the threshold is reached, the wait doubles per
+// further failure until it caps.
+func backoffInterval(interval time.Duration, consecutiveFailures int) time.Duration {
+	if consecutiveFailures < mirrorSyncFailureThreshold || interval <= 0 {
+		return interval
+	}
+	multiplier := int64(1) << (consecutiveFailures - mirrorSyncFailureThreshold + 1)
+	backoff := interval * time.Duration(multiplier)
+	if backoff <= 0 || backoff > mirrorMaxBackoffInterval {
+		return mirrorMaxBackoffInterval
+	}
+	return backoff
+}
+
+// recordSyncFailure bumps the consecutive failure count of the mirror, stores
+// the public category of the failure and pushes the next sync back. Below the
+// failure threshold the next sync stays one interval away, above it the wait
+// backs off exponentially. A manual sync can still queue the mirror at any
+// time, since it does not read the next sync time.
+func (s *MirrorsStore) recordSyncFailure(ctx context.Context, repoID int64, failure MirrorSyncError, at time.Time) error {
 	db := s.db.WithContext(ctx)
 	m := new(Mirror)
 	err := db.Where("repo_id = ?", repoID).Take(m).Error
 	if err != nil {
 		return errors.Wrap(err, "get mirror")
 	}
-	// Computed in Go, because the interval column is 32-bit on PostgreSQL.
-	nextSync := after.Unix() + int64(m.Interval)*60*60
-	return db.Model(new(Mirror)).
-		Where("repo_id = ? AND ? = ?", repoID, clause.Column{Name: "interval"}, m.Interval).
-		UpdateColumn("next_update_unix", nextSync).
-		Error
+
+	failures := m.ConsecutiveFailures + 1
+	nextSync := at.Add(backoffInterval(time.Duration(m.Interval)*time.Hour, failures))
+	return db.Model(new(Mirror)).Where("repo_id = ?", repoID).Updates(map[string]any{
+		"updated_unix":         at.Unix(),
+		"consecutive_failures": failures,
+		"last_error":           string(failure),
+		"next_update_unix":     nextSync.Unix(),
+	}).Error
 }
 
-// markSynced records that the mirror of the repository with given ID synced at
-// given time.
-func (s *MirrorsStore) markSynced(ctx context.Context, repoID int64, at time.Time) error {
-	return s.db.WithContext(ctx).
-		Model(new(Mirror)).
-		Where("repo_id = ?", repoID).
-		UpdateColumn("updated_unix", at.Unix()).
-		Error
+// recordSyncSuccess marks the mirror as successfully synced at given time. It
+// clears the failure count and the last error category, records the last
+// successful sync time and schedules the next sync one interval later. Only
+// the listed columns are written, so settings saved while the mirror synced
+// are kept.
+func (s *MirrorsStore) recordSyncSuccess(ctx context.Context, repoID int64, at time.Time) error {
+	db := s.db.WithContext(ctx)
+	m := new(Mirror)
+	err := db.Where("repo_id = ?", repoID).Take(m).Error
+	if err != nil {
+		return errors.Wrap(err, "get mirror")
+	}
+	nextSync := at.Unix() + int64(m.Interval)*60*60
+	return db.Model(new(Mirror)).Where("repo_id = ?", repoID).Updates(map[string]any{
+		"updated_unix":              at.Unix(),
+		"last_successful_sync_unix": at.Unix(),
+		"consecutive_failures":      0,
+		"last_error":                "",
+		"next_update_unix":          nextSync,
+	}).Error
 }
 
 const gitShortEmptyID = "0000000"
@@ -408,6 +490,31 @@ func isMirrorURLAccessible(timeout time.Duration, url string) bool {
 	return err == nil
 }
 
+var (
+	// mirrorAuthFailurePatterns match Git output of a source that rejected the
+	// credentials of the mirror, e.g., "Authentication failed", "fatal: could
+	// not read Username", "403 Forbidden" and "fatal: Authentication failed for".
+	mirrorAuthFailurePatterns = lazyregexp.New(`(?i)authentication failed|could not read (username|password)|http basic: access denied|403( forbidden)?|invalid credentials|permission denied`)
+	// mirrorNotFoundPatterns match Git output of a source that no longer hosts
+	// the repository, e.g., "not found", "does not exist" and "404".
+	mirrorNotFoundPatterns = lazyregexp.New(`(?i)not found|does not exist|404|no such repository|repository .* (doesn't|does not) exist`)
+)
+
+// classifyMirrorSyncError turns a sync failure into a category that is safe to
+// show to anyone who can see the repository. The raw error may contain the
+// source URL with credentials, so only the category is persisted or returned.
+func classifyMirrorSyncError(err error) MirrorSyncError {
+	msg := err.Error()
+	switch {
+	case mirrorAuthFailurePatterns.Regexp().MatchString(msg):
+		return MirrorSyncErrorAuth
+	case mirrorNotFoundPatterns.Regexp().MatchString(msg):
+		return MirrorSyncErrorNotFound
+	default:
+		return MirrorSyncErrorFailed
+	}
+}
+
 // mirrorRemoteUpdate fetches updates for the mirror repository in given path,
 // and returns the output that reports updated references.
 func mirrorRemoteUpdate(timeout time.Duration, repoPath string, prune bool) (string, error) {
@@ -419,8 +526,10 @@ func mirrorRemoteUpdate(timeout time.Duration, repoPath string, prune bool) (str
 	})
 }
 
-// runSync returns true if sync finished without error.
-func (m *Mirror) runSync(logger *logx.Logger) ([]*mirrorSyncResult, bool) {
+// runSync returns true if sync finished without error. The error category is
+// only meaningful when the sync failed, and never carries the source address
+// or credentials.
+func (m *Mirror) runSync(logger *logx.Logger) ([]*mirrorSyncResult, MirrorSyncError, bool) {
 	repoPath := m.Repo.RepoPath()
 	wikiPath := m.Repo.WikiPath()
 	timeout := time.Duration(conf.Git.Timeout.Mirror) * time.Second
@@ -438,7 +547,7 @@ func (m *Mirror) runSync(logger *logx.Logger) ([]*mirrorSyncResult, bool) {
 		if err := Handle.Notices().Create(context.TODO(), NoticeTypeRepository, desc); err != nil {
 			logger.Error("Failed to create repository notice", "error", err)
 		}
-		return nil, false
+		return nil, MirrorSyncErrorBlockedLocalAddress, false
 	}
 
 	// Do a fast-fail test against the repository URL to ensure it is accessible,
@@ -448,7 +557,7 @@ func (m *Mirror) runSync(logger *logx.Logger) ([]*mirrorSyncResult, bool) {
 		if err := Handle.Notices().Create(context.TODO(), NoticeTypeRepository, desc); err != nil {
 			logger.Error("Failed to create repository notice", "error", err)
 		}
-		return nil, false
+		return nil, MirrorSyncErrorUnreachable, false
 	}
 
 	output, err := mirrorRemoteUpdate(timeout, repoPath, m.EnablePrune)
@@ -461,7 +570,7 @@ func (m *Mirror) runSync(logger *logx.Logger) ([]*mirrorSyncResult, bool) {
 		); err != nil {
 			logger.Error("Failed to create repository notice", "error", err)
 		}
-		return nil, false
+		return nil, classifyMirrorSyncError(err), false
 	}
 
 	if err := m.Repo.UpdateSize(context.Background()); err != nil {
@@ -482,7 +591,7 @@ func (m *Mirror) runSync(logger *logx.Logger) ([]*mirrorSyncResult, bool) {
 		}
 	}
 
-	return parseRemoteUpdateOutput(logger, output), true
+	return parseRemoteUpdateOutput(logger, output), "", true
 }
 
 // MirrorUpdate checks and updates mirror repositories.
@@ -519,17 +628,30 @@ func SyncMirrors(logger *logx.Logger) {
 		id, _ := strconv.ParseInt(repoID, 10, 64)
 		m, err := mirrors.GetByRepoID(ctx, id)
 		if err != nil {
+			if IsMirrorNotExist(err) {
+				// The mirror was deleted, or converted to a regular repository,
+				// while its sync was queued. Nothing is left to sync, and the
+				// removed queue entry must not be added back.
+				logger.Debug("Skipping sync of a mirror that no longer exists", "repoID", repoID)
+				continue
+			}
 			logger.Error("Failed to get mirror", "repoID", repoID, "error", err)
 			continue
 		}
 
-		results, ok := m.runSync(logger)
+		results, failure, ok := m.runSync(logger)
 		if !ok {
+			if err = mirrors.recordSyncFailure(ctx, m.RepoID, failure, time.Now()); err != nil {
+				logger.Error("Failed to record mirror sync failure", "repoID", m.RepoID, "error", err)
+			}
 			continue
 		}
 
-		if err = mirrors.scheduleNextSync(ctx, m.RepoID, time.Now()); err != nil {
-			logger.Error("Failed to schedule next sync of mirror", "repoID", m.RepoID, "error", err)
+		// Record the success before the post-processing below, which can fail
+		// and skip the rest of the iteration. The Git data already arrived, so
+		// the failure count and the schedule must not wait for it.
+		if err = mirrors.recordSyncSuccess(ctx, m.RepoID, time.Now()); err != nil {
+			logger.Error("Failed to record mirror sync success", "repoID", m.RepoID, "error", err)
 			continue
 		}
 
@@ -674,11 +796,6 @@ func SyncMirrors(logger *logx.Logger) {
 				logger.Error("Failed to create action for mirror sync push", "repoID", m.RepoID, "error", err)
 				continue
 			}
-		}
-
-		if err = mirrors.markSynced(ctx, m.RepoID, time.Now()); err != nil {
-			logger.Error("Failed to update mirror sync time", "repoID", m.RepoID, "error", err)
-			continue
 		}
 
 		if m.Repo.IsEmpty {

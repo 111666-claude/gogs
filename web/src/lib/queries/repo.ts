@@ -209,12 +209,30 @@ export interface RepoAdvancedSettings {
   pullsSquashMessage: "" | "title" | "title_description" | "title_commits";
 }
 
+// MirrorSyncError is the public category of a failed mirror sync. The server
+// never sends the source address, credentials or other network details.
+export type MirrorSyncError =
+  | "blocked_local_address"
+  | "unreachable"
+  | "auth"
+  | "not_found"
+  | "failed";
+
 export interface RepoMirrorSettings {
   address: string;
   interval: number;
   enablePrune: boolean;
   // Only sent for mirrors that synced since they were created.
   lastSyncedAt?: string;
+  // Count of failed syncs since the last successful one.
+  consecutiveFailures: number;
+  // Public category of the most recent failed sync, empty when the last sync
+  // succeeded.
+  lastError?: MirrorSyncError | "";
+  // Only sent for mirrors that synced successfully once.
+  lastSuccessfulSyncAt?: string;
+  // When the next automatic sync is scheduled.
+  nextSyncAt: string;
 }
 
 export interface RepoSettingsData {

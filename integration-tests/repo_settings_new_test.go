@@ -170,9 +170,14 @@ func TestRepoSettingsMirror(t *testing.T) {
 	assert.Equal(t, repoSettingsHead(t, source, branch), repoSettingsHead(t, mirror, branch))
 
 	type mirrorSettings struct {
-		Address     string `json:"address"`
-		Interval    int    `json:"interval"`
-		EnablePrune bool   `json:"enablePrune"`
+		Address              string     `json:"address"`
+		Interval             int        `json:"interval"`
+		EnablePrune          bool       `json:"enablePrune"`
+		LastSyncedAt         *time.Time `json:"lastSyncedAt"`
+		ConsecutiveFailures  int        `json:"consecutiveFailures"`
+		LastError            string     `json:"lastError"`
+		LastSuccessfulSyncAt *time.Time `json:"lastSuccessfulSyncAt"`
+		NextSyncAt           time.Time  `json:"nextSyncAt"`
 	}
 	var settings struct {
 		Mirror         *mirrorSettings `json:"mirror"`
@@ -201,7 +206,12 @@ func TestRepoSettingsMirror(t *testing.T) {
 	settings.Mirror = nil
 	c.doJSON(http.MethodGet, repoSettingsAPIPath(mirror, "/settings"), nil, http.StatusOK, &settings)
 	require.NotNil(t, settings.Mirror)
-	assert.Equal(t, mirrorSettings{Address: cloneAddr, Interval: 24}, *settings.Mirror)
+	assert.Equal(t, cloneAddr, settings.Mirror.Address)
+	assert.Equal(t, 24, settings.Mirror.Interval)
+	assert.False(t, settings.Mirror.EnablePrune)
+	assert.Zero(t, settings.Mirror.ConsecutiveFailures)
+	assert.Empty(t, settings.Mirror.LastError)
+	assert.False(t, settings.Mirror.NextSyncAt.IsZero())
 
 	mirrorPath := database.RepoPath(mirror.Owner, mirror.Name)
 	sourcePath := database.RepoPath(source.Owner, source.Name)

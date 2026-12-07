@@ -327,14 +327,17 @@ Indexes:
 # Table "mirror"
 
 ```
-    Field     |      Column      |          PostgreSQL           |             MySQL             |            SQLite3            
---------------+------------------+-------------------------------+-------------------------------+-------------------------------
- ID           | id               | BIGSERIAL                     | BIGINT AUTO_INCREMENT         | INTEGER AUTOINCREMENT         
- RepoID       | repo_id          | BIGINT                        | BIGINT                        | INTEGER                       
- Interval     | interval         | BIGINT                        | BIGINT                        | INTEGER                       
- EnablePrune  | enable_prune     | BOOLEAN NOT NULL DEFAULT TRUE | BOOLEAN NOT NULL DEFAULT TRUE | NUMERIC NOT NULL DEFAULT TRUE 
- LastSyncUnix | updated_unix     | BIGINT                        | BIGINT                        | INTEGER                       
- NextSyncUnix | next_update_unix | BIGINT                        | BIGINT                        | INTEGER                       
+         Field          |          Column           |          PostgreSQL           |              MySQL               |            SQLite3            
+------------------------+---------------------------+-------------------------------+----------------------------------+-------------------------------
+ ID                     | id                        | BIGSERIAL                     | BIGINT AUTO_INCREMENT            | INTEGER AUTOINCREMENT         
+ RepoID                 | repo_id                   | BIGINT                        | BIGINT                           | INTEGER                       
+ Interval               | interval                  | BIGINT                        | BIGINT                           | INTEGER                       
+ EnablePrune            | enable_prune              | BOOLEAN NOT NULL DEFAULT TRUE | BOOLEAN NOT NULL DEFAULT TRUE    | NUMERIC NOT NULL DEFAULT TRUE 
+ LastSyncUnix           | updated_unix              | BIGINT                        | BIGINT                           | INTEGER                       
+ NextSyncUnix           | next_update_unix          | BIGINT                        | BIGINT                           | INTEGER                       
+ ConsecutiveFailures    | consecutive_failures      | BIGINT NOT NULL DEFAULT 0     | BIGINT NOT NULL DEFAULT 0        | INTEGER NOT NULL DEFAULT 0    
+ LastError              | last_error                | TEXT NOT NULL DEFAULT ''      | VARCHAR(191) NOT NULL DEFAULT '' | TEXT NOT NULL DEFAULT ""      
+ LastSuccessfulSyncUnix | last_successful_sync_unix | BIGINT NOT NULL DEFAULT 0     | BIGINT NOT NULL DEFAULT 0        | INTEGER NOT NULL DEFAULT 0    
 
 Primary keys: id
 ```

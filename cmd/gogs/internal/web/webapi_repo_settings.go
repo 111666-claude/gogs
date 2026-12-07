@@ -74,6 +74,18 @@ type repoMirrorSettings struct {
 	// LastSyncedAt is only sent for mirrors that synced since they were
 	// created.
 	LastSyncedAt *time.Time `json:"lastSyncedAt,omitempty"`
+	// ConsecutiveFailures counts the failed syncs since the last successful
+	// one.
+	ConsecutiveFailures int `json:"consecutiveFailures"`
+	// LastError is the public category of the most recent failed sync. It
+	// never carries the source address or credentials, and is empty when the
+	// last sync succeeded.
+	LastError string `json:"lastError,omitempty"`
+	// LastSuccessfulSyncAt is only sent for mirrors that synced successfully
+	// once.
+	LastSuccessfulSyncAt *time.Time `json:"lastSuccessfulSyncAt,omitempty"`
+	// NextSyncAt says when the next automatic sync is scheduled.
+	NextSyncAt time.Time `json:"nextSyncAt"`
 }
 
 type repoAdvancedSettings struct {
@@ -194,12 +206,18 @@ func getRepoSettings(c flamego.Context, logger *logx.Logger, viewer *database.Us
 			return http.StatusInternalServerError, nil, errors.Wrap(err, "get mirror")
 		}
 		settings.Mirror = &repoMirrorSettings{
-			Address:     mirror.RawAddress(),
-			Interval:    mirror.Interval,
-			EnablePrune: mirror.EnablePrune,
+			Address:             mirror.RawAddress(),
+			Interval:            mirror.Interval,
+			EnablePrune:         mirror.EnablePrune,
+			ConsecutiveFailures: mirror.ConsecutiveFailures,
+			LastError:           mirror.LastError,
+			NextSyncAt:          mirror.NextSync,
 		}
 		if mirror.LastSyncUnix > 0 {
 			settings.Mirror.LastSyncedAt = &mirror.LastSync
+		}
+		if mirror.LastSuccessfulSyncUnix > 0 {
+			settings.Mirror.LastSuccessfulSyncAt = &mirror.LastSuccessfulSync
 		}
 	}
 	return http.StatusOK, settings, nil

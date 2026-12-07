@@ -4,10 +4,12 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"unknwon.dev/x/logx"
@@ -33,8 +35,9 @@ func TestMirrors(t *testing.T) {
 		{"Update", mirrorsUpdate},
 		{"DeleteByRepoID", mirrorsDeleteByRepoID},
 		{"listDueRepoIDs", mirrorsListDueRepoIDs},
-		{"markSynced", mirrorsMarkSynced},
-		{"scheduleNextSync", mirrorsScheduleNextSync},
+		{"recordSyncFailure", mirrorsRecordSyncFailure},
+		{"recordSyncSuccess", mirrorsRecordSyncSuccess},
+		{"DeleteByRepoIDPurgesQueue", mirrorsDeleteByRepoIDPurgesQueue},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(func() {
@@ -166,66 +169,143 @@ func mirrorsListDueRepoIDs(t *testing.T, ctx context.Context, s *MirrorsStore) {
 	assert.ElementsMatch(t, []int64{due.RepoID, dueNow.RepoID}, got)
 }
 
-func mirrorsMarkSynced(t *testing.T, ctx context.Context, s *MirrorsStore) {
-	nextSync := time.Unix(1_800_000_000, 0)
-	m1 := newTestMirror(t, ctx, s, "repo1", 8, nextSync)
-	m2 := newTestMirror(t, ctx, s, "repo2", 8, nextSync)
-
-	syncedAt := time.Unix(1_700_000_000, 0)
-	err := s.markSynced(ctx, m1.RepoID, syncedAt)
-	require.NoError(t, err)
-
-	got, err := s.GetByRepoID(ctx, m1.RepoID)
-	require.NoError(t, err)
-	assert.Equal(t, syncedAt.Unix(), got.LastSync.Unix())
-	assert.Equal(t, nextSync.Unix(), got.NextSync.Unix(), "next sync changed")
-
-	got, err = s.GetByRepoID(ctx, m2.RepoID)
-	require.NoError(t, err)
-	assert.NotEqual(t, syncedAt.Unix(), got.LastSync.Unix())
+func TestBackoffInterval(t *testing.T) {
+	interval := time.Hour
+	for _, tc := range []struct {
+		failures int
+		want     time.Duration
+	}{
+		{0, interval},
+		{1, interval},
+		// The threshold is reached, so the first backoff doubles the wait.
+		{2, 2 * time.Hour},
+		{3, 4 * time.Hour},
+		{4, 8 * time.Hour},
+		{5, 16 * time.Hour},
+		{6, mirrorMaxBackoffInterval},
+		{100, mirrorMaxBackoffInterval},
+	} {
+		assert.Equal(t, tc.want, backoffInterval(interval, tc.failures), "failures: %d", tc.failures)
+	}
 }
 
-func mirrorsScheduleNextSync(t *testing.T, ctx context.Context, s *MirrorsStore) {
-	nextSync := time.Unix(1_800_000_000, 0)
-	m1 := newTestMirror(t, ctx, s, "repo1", 8, nextSync)
-	m2 := newTestMirror(t, ctx, s, "repo2", 8, nextSync)
-	syncedAt := time.Unix(1_700_000_000, 0)
-	err := s.markSynced(ctx, m1.RepoID, syncedAt)
+func mirrorsRecordSyncFailure(t *testing.T, ctx context.Context, s *MirrorsStore) {
+	m := newTestMirror(t, ctx, s, "repo1", 1, time.Unix(1_800_000_000, 0))
+	failedAt := time.Unix(1_800_000_300, 0)
+
+	// The first failure stays on the regular interval, since the threshold of
+	// two consecutive failures is not reached.
+	err := s.recordSyncFailure(ctx, m.RepoID, MirrorSyncErrorUnreachable, failedAt)
+	require.NoError(t, err)
+	got, err := s.GetByRepoID(ctx, m.RepoID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.ConsecutiveFailures)
+	assert.Equal(t, string(MirrorSyncErrorUnreachable), got.LastError)
+	assert.Equal(t, failedAt.Unix(), got.LastSyncUnix, "failed attempt time is recorded")
+	assert.Equal(t, failedAt.Add(time.Hour).Unix(), got.NextSyncUnix)
+	assert.Equal(t, int64(0), got.LastSuccessfulSyncUnix)
+
+	// The second failure reaches the threshold, so it backs off to twice the
+	// interval.
+	err = s.recordSyncFailure(ctx, m.RepoID, MirrorSyncErrorUnreachable, failedAt)
+	require.NoError(t, err)
+	got, err = s.GetByRepoID(ctx, m.RepoID)
+	require.NoError(t, err)
+	assert.Equal(t, 2, got.ConsecutiveFailures)
+	assert.Equal(t, failedAt.Add(2*time.Hour).Unix(), got.NextSyncUnix)
+
+	// Every further failure doubles the wait again.
+	err = s.recordSyncFailure(ctx, m.RepoID, MirrorSyncErrorAuth, failedAt)
+	require.NoError(t, err)
+	got, err = s.GetByRepoID(ctx, m.RepoID)
+	require.NoError(t, err)
+	assert.Equal(t, 3, got.ConsecutiveFailures)
+	assert.Equal(t, string(MirrorSyncErrorAuth), got.LastError)
+	assert.Equal(t, failedAt.Add(4*time.Hour).Unix(), got.NextSyncUnix)
+
+	// Another mirror is untouched.
+	other := newTestMirror(t, ctx, s, "repo2", 1, time.Unix(1_800_000_000, 0))
+	gotOther, err := s.GetByRepoID(ctx, other.RepoID)
+	require.NoError(t, err)
+	assert.Equal(t, 0, gotOther.ConsecutiveFailures)
+	assert.Empty(t, gotOther.LastError)
+}
+
+func mirrorsRecordSyncSuccess(t *testing.T, ctx context.Context, s *MirrorsStore) {
+	m := newTestMirror(t, ctx, s, "repo1", 2, time.Unix(1_800_000_000, 0))
+	failedAt := time.Unix(1_800_000_300, 0)
+	require.NoError(t, s.recordSyncFailure(ctx, m.RepoID, MirrorSyncErrorUnreachable, failedAt))
+	require.NoError(t, s.recordSyncFailure(ctx, m.RepoID, MirrorSyncErrorUnreachable, failedAt))
+
+	syncedAt := time.Unix(1_800_000_600, 0)
+	err := s.recordSyncSuccess(ctx, m.RepoID, syncedAt)
 	require.NoError(t, err)
 
-	// Settings saved while the mirror synced.
-	saved, err := s.GetByRepoID(ctx, m1.RepoID)
+	got, err := s.GetByRepoID(ctx, m.RepoID)
 	require.NoError(t, err)
-	saved.Interval = 3
-	saved.EnablePrune = false
-	err = s.Update(ctx, saved)
-	require.NoError(t, err)
+	assert.Equal(t, 0, got.ConsecutiveFailures, "failures are reset")
+	assert.Empty(t, got.LastError, "error category is cleared")
+	assert.Equal(t, syncedAt.Unix(), got.LastSuccessfulSyncUnix)
+	assert.Equal(t, syncedAt.Unix(), got.LastSyncUnix)
+	assert.Equal(t, syncedAt.Add(2*time.Hour).Unix(), got.NextSyncUnix)
 
-	after := time.Unix(1_750_000_000, 0)
-	err = s.scheduleNextSync(ctx, m1.RepoID, after)
+	// The next failure starts counting from zero again, so no backoff.
+	err = s.recordSyncFailure(ctx, m.RepoID, MirrorSyncErrorFailed, failedAt)
 	require.NoError(t, err)
+	got, err = s.GetByRepoID(ctx, m.RepoID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, got.ConsecutiveFailures)
+	assert.Equal(t, failedAt.Add(2*time.Hour).Unix(), got.NextSyncUnix)
 
-	got, err := s.GetByRepoID(ctx, m1.RepoID)
+	// Times past 2038 and long intervals do not fit in 32 bits, so the next
+	// sync time is computed in Go.
+	got.Interval = 1_000_000
+	require.NoError(t, s.Update(ctx, got))
+	later := time.Unix(2_200_000_000, 0)
+	require.NoError(t, s.recordSyncSuccess(ctx, m.RepoID, later))
+	got, err = s.GetByRepoID(ctx, m.RepoID)
 	require.NoError(t, err)
-	assert.Equal(t, after.Add(3*time.Hour).Unix(), got.NextSync.Unix())
-	assert.Equal(t, 3, got.Interval)
-	assert.False(t, got.EnablePrune)
-	assert.Equal(t, syncedAt.Unix(), got.LastSync.Unix())
+	assert.Equal(t, later.Unix()+1_000_000*60*60, got.NextSyncUnix)
+}
 
-	got, err = s.GetByRepoID(ctx, m2.RepoID)
-	require.NoError(t, err)
-	assert.Equal(t, nextSync.Unix(), got.NextSync.Unix(), "next sync of another mirror changed")
+func mirrorsDeleteByRepoIDPurgesQueue(t *testing.T, ctx context.Context, s *MirrorsStore) {
+	m1 := newTestMirror(t, ctx, s, "repo1", 8, time.Now())
+	m2 := newTestMirror(t, ctx, s, "repo2", 8, time.Now())
+	MirrorQueue.Add(m1.RepoID)
+	MirrorQueue.Add(m2.RepoID)
+	require.Equal(t, 2, MirrorQueue.Len())
 
-	// Times past 2038 and long intervals do not fit in 32 bits.
-	saved.Interval = 1_000_000
-	err = s.Update(ctx, saved)
+	err := s.DeleteByRepoID(ctx, m1.RepoID)
 	require.NoError(t, err)
-	after = time.Unix(2_200_000_000, 0)
-	err = s.scheduleNextSync(ctx, m1.RepoID, after)
-	require.NoError(t, err)
-	got, err = s.GetByRepoID(ctx, m1.RepoID)
-	require.NoError(t, err)
-	assert.Equal(t, after.Unix()+1_000_000*60*60, got.NextSyncUnix)
+	assert.Equal(t, 1, MirrorQueue.Len())
+	assert.False(t, MirrorQueue.Exist(m1.RepoID), "deleted mirror is no longer queued")
+	assert.True(t, MirrorQueue.Exist(m2.RepoID), "other mirrors stay queued")
+
+	// Drain the remaining entry so it does not leak into other tests.
+	queued := <-MirrorQueue.Queue()
+	MirrorQueue.Remove(queued)
+	assert.Equal(t, strconv.FormatInt(m2.RepoID, 10), queued)
+}
+
+func TestClassifyMirrorSyncError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want MirrorSyncError
+	}{
+		{"authentication failed", errors.New("fatal: Authentication failed for 'https://example.com/repo.git'"), MirrorSyncErrorAuth},
+		{"http 403", errors.New("remote: 403 Forbidden"), MirrorSyncErrorAuth},
+		{"could not read username", errors.New("fatal: could not read Username for 'https://example.com': terminal prompts disabled"), MirrorSyncErrorAuth},
+		{"not found", errors.New("fatal: repository 'https://example.com/missing.git' not found"), MirrorSyncErrorNotFound},
+		{"http 404", errors.New("remote: 404"), MirrorSyncErrorNotFound},
+		{"does not exist", errors.New("fatal: remote error: Repository does not exist"), MirrorSyncErrorNotFound},
+		{"other failure", errors.New("fatal: early EOF"), MirrorSyncErrorFailed},
+		{"empty message", errors.New(""), MirrorSyncErrorFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, classifyMirrorSyncError(tc.err))
+		})
+	}
 }
 
 func TestParseRemoteUpdateOutput(t *testing.T) {

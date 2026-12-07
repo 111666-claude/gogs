@@ -40,12 +40,12 @@ func (q *UniqueQueue) Exist(id any) bool {
 // AddFunc adds new instance to the queue with a custom runnable function,
 // the queue is blocked until the function exits.
 func (q *UniqueQueue) AddFunc(id any, fn func()) {
-	if q.Exist(id) {
-		return
-	}
-
 	idStr := fmt.Sprintf("%v", id)
 	q.table.Lock()
+	if q.table.pool[idStr] {
+		q.table.Unlock()
+		return
+	}
 	q.table.pool[idStr] = true
 	if fn != nil {
 		fn()
@@ -62,6 +62,36 @@ func (q *UniqueQueue) Add(id any) {
 // Remove removes instance from the queue.
 func (q *UniqueQueue) Remove(id any) {
 	q.table.Stop(fmt.Sprintf("%v", id))
+}
+
+// Purge drops every queued instance for which keep returns false, and returns
+// how many it dropped. Entries a consumer already took are not in the channel
+// anymore and are not affected. Kept entries are buffered locally and put back
+// once, so each one is visited exactly once even while a consumer receives.
+func (q *UniqueQueue) Purge(keep func(id string) bool) int {
+	q.table.Lock()
+	defer q.table.Unlock()
+
+	kept := make([]string, 0, len(q.queue))
+	dropped := 0
+	for {
+		select {
+		case id := <-q.queue:
+			if keep(id) {
+				kept = append(kept, id)
+				continue
+			}
+			delete(q.table.pool, id)
+			dropped++
+		default:
+			// All entries fit when they were queued, and purging only removed
+			// some, so putting the kept ones back never blocks.
+			for _, id := range kept {
+				q.queue <- id
+			}
+			return dropped
+		}
+	}
 }
 
 // Len returns how many IDs are waiting in the queue.

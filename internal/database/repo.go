@@ -1866,6 +1866,15 @@ func DeleteRepository(logger *logx.Logger, ownerID, repoID int64) error {
 		return errors.Newf("commit: %v", err)
 	}
 
+	// The mirror row is gone, so a sync still queued must not run or be queued
+	// again by the next scheduled scan.
+	if repo.IsMirror {
+		repoIDStr := strconv.FormatInt(repoID, 10)
+		MirrorQueue.Purge(func(id string) bool {
+			return id != repoIDStr
+		})
+	}
+
 	// Remove repository files.
 	repoPath := repo.RepoPath()
 	RemoveAllWithNotice(logger, "Delete repository files", repoPath)

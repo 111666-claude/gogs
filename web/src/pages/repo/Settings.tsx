@@ -381,6 +381,24 @@ function BasicSettings({ owner, name, settings }: { owner: string; name: string;
 
 const MIRROR_FIELDS = ["interval", "address"] as const;
 
+// mirrorSyncErrorKey maps the public category of a failed mirror sync to its
+// locale key. The server sends no other details, so nothing sensitive can
+// leak through the label.
+function mirrorSyncErrorKey(error: NonNullable<RepoMirrorSettings["lastError"]>) {
+  switch (error) {
+    case "blocked_local_address":
+      return "repo.mirror_sync_error_blocked_local_address";
+    case "unreachable":
+      return "repo.mirror_sync_error_unreachable";
+    case "auth":
+      return "repo.mirror_sync_error_auth";
+    case "not_found":
+      return "repo.mirror_sync_error_not_found";
+    default:
+      return "repo.mirror_sync_error_failed";
+  }
+}
+
 function MirrorSettings({ owner, name, mirror }: { owner: string; name: string; mirror: RepoMirrorSettings }) {
   const { t } = useTranslation();
   const refresh = useRefresh(owner, name);
@@ -409,8 +427,51 @@ function MirrorSettings({ owner, name, mirror }: { owner: string; name: string; 
     save.mutate();
   };
 
+  const failing = mirror.consecutiveFailures > 0 && mirror.lastError !== "";
+
   return (
     <>
+      <section aria-label={t("repo.settings.mirror_sync_status")} className="mb-6 flex flex-col gap-3">
+        <h2 className="text-base font-semibold">{t("repo.settings.mirror_sync_status")}</h2>
+        {failing ? (
+          <p
+            role="alert"
+            className="flex flex-wrap items-center gap-2 rounded-md border border-(--color-warning) bg-(--color-warning)/10 px-3 py-2 text-sm"
+          >
+            <TriangleAlert className="size-4 shrink-0 text-(--color-warning)" aria-hidden />
+            <span>
+              {t("repo.mirror_sync_failed_summary", {
+                count: mirror.consecutiveFailures,
+                error: t(mirrorSyncErrorKey(mirror.lastError as NonNullable<RepoMirrorSettings["lastError"]>)),
+              })}
+            </span>
+          </p>
+        ) : null}
+        <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+          <div className="flex flex-wrap gap-x-2">
+            <dt className="text-(--color-muted-foreground)">{t("repo.mirror_consecutive_failures")}</dt>
+            <dd className={cn("font-medium tabular-nums", failing && "text-(--color-destructive)")}>
+              {mirror.consecutiveFailures}
+            </dd>
+          </div>
+          <div className="flex flex-wrap gap-x-2">
+            <dt className="text-(--color-muted-foreground)">{t("repo.mirror_next_sync")}</dt>
+            <dd className="font-medium">{DATE_TIME_FMT.format(new Date(mirror.nextSyncAt))}</dd>
+          </div>
+          <div className="flex flex-wrap gap-x-2">
+            <dt className="text-(--color-muted-foreground)">{t("repo.mirror_last_successful_sync")}</dt>
+            <dd className="font-medium">
+              {mirror.lastSuccessfulSyncAt ? DATE_TIME_FMT.format(new Date(mirror.lastSuccessfulSyncAt)) : t("repo.mirror_never_synced")}
+            </dd>
+          </div>
+          <div className="flex flex-wrap gap-x-2">
+            <dt className="text-(--color-muted-foreground)">{t("repo.mirror_last_synced")}</dt>
+            <dd className="font-medium">
+              {mirror.lastSyncedAt ? DATE_TIME_FMT.format(new Date(mirror.lastSyncedAt)) : t("repo.mirror_never_synced")}
+            </dd>
+          </div>
+        </dl>
+      </section>
       <form onSubmit={onSubmit} noValidate>
         <fieldset disabled={save.isPending} className="contents">
           <FormAlert message={formError} />
@@ -468,11 +529,7 @@ function MirrorSettings({ owner, name, mirror }: { owner: string; name: string; 
         <Button type="button" variant="outline" disabled={sync.isPending} onClick={() => sync.mutate()}>
           {t("repo.settings.sync_mirror")}
         </Button>
-        {mirror.lastSyncedAt ? (
-          <p className="text-sm text-(--color-muted-foreground)">
-            {t("repo.mirror_last_synced")} {DATE_TIME_FMT.format(new Date(mirror.lastSyncedAt))}
-          </p>
-        ) : null}
+        <p className="text-sm text-(--color-muted-foreground)">{t("repo.settings.mirror_manual_sync_hint")}</p>
       </div>
     </>
   );
