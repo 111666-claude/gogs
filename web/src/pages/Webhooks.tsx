@@ -12,6 +12,7 @@ import { RichText } from "@/components/RichText";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { webContext } from "@/lib/context";
 import { formErrors } from "@/lib/queries/request";
@@ -26,6 +27,7 @@ import {
   type WebhookType,
   createWebhook,
   deleteWebhook,
+  parseBranchFilterText,
   redeliverWebhook,
   testWebhook,
   updateWebhook,
@@ -39,7 +41,7 @@ import { RepoSettingsLayout } from "@/pages/repo/Settings";
 const DATE_TIME_FMT = new Intl.DateTimeFormat(webContext.lang, { dateStyle: "medium", timeStyle: "medium" });
 const PRE_CLASS =
   "glass rounded-md border border-(--color-border) px-3 py-2 font-mono text-xs whitespace-pre-wrap wrap-anywhere";
-const FIELD_ORDER = ["url", "channel"] as const;
+const FIELD_ORDER = ["url", "channel", "branchFilter"] as const;
 
 // WEBHOOK_TYPES are the kinds of webhooks, with their names and logos.
 const WEBHOOK_TYPES: Record<WebhookType, { name: string; logo: string; site: string }> = {
@@ -216,6 +218,7 @@ const NEW_SETTINGS: Omit<WebhookSettings, "type"> = {
     pullRequest: false,
     release: false,
   },
+  branchFilter: [],
   active: true,
 };
 
@@ -226,10 +229,16 @@ function WebhookForm({ scope, type, hook }: { scope: WebhookScope; type: Webhook
   const router = useRouter();
   const navigate = useNavigate();
   const [form, setForm] = useState<WebhookSettings>(() => hook?.settings ?? { ...NEW_SETTINGS, type });
+  // The filter is edited as one pattern per line, while the API takes a list.
+  const [branchFilterText, setBranchFilterText] = useState(() => (form.branchFilter ?? []).join("\n"));
   const save = useMutation({
     mutationFn: async () => {
-      if (hook) await updateWebhook(scope, hook.id, form);
-      else await createWebhook(scope, form);
+      const settings: WebhookSettings = {
+        ...form,
+        branchFilter: parseBranchFilterText(branchFilterText),
+      };
+      if (hook) await updateWebhook(scope, hook.id, settings);
+      else await createWebhook(scope, settings);
     },
     onSuccess: async () => {
       if (hook) {
@@ -399,6 +408,28 @@ function WebhookForm({ scope, type, hook }: { scope: WebhookScope; type: Webhook
                 ))}
               </div>
             ) : null}
+          </div>
+
+          <div className="border-t border-(--color-border) pt-5">
+            <FormField
+              id="branchFilter"
+              label={t("repo.settings.webhook.branch_filter")}
+              helper={<RichText text={t("repo.settings.webhook.branch_filter_desc")} />}
+              error={fields.branchFilter}
+              invalid={"branchFilter" in fields}
+            >
+              <Textarea
+                id="branchFilter"
+                name="branchFilter"
+                rows={3}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={t("repo.settings.webhook.branch_filter_placeholder")}
+                value={branchFilterText}
+                onChange={(e) => setBranchFilterText(e.target.value)}
+                className="font-mono text-xs leading-relaxed"
+              />
+            </FormField>
           </div>
 
           <div className="border-t border-(--color-border) pt-5">

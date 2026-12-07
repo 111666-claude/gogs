@@ -133,6 +133,33 @@ type webhookEvents struct {
 	Release      bool `json:"release"`
 }
 
+// webhookBranchFilter accepts the branch ref filter as either an array of
+// patterns or a single newline/comma-separated string.
+type webhookBranchFilter []string
+
+func (f *webhookBranchFilter) UnmarshalJSON(data []byte) error {
+	var patterns []string
+	if err := json.Unmarshal(data, &patterns); err == nil {
+		*f = patterns
+		return nil
+	}
+	var text string
+	if err := json.Unmarshal(data, &text); err != nil {
+		return err
+	}
+	*f = database.ParseBranchFilterPatterns(text)
+	return nil
+}
+
+// MarshalJSON keeps the settings contract an array even when the webhook has
+// no filter, so the edit form can join it without a null check.
+func (f webhookBranchFilter) MarshalJSON() ([]byte, error) {
+	if f == nil {
+		return []byte("[]"), nil
+	}
+	return json.Marshal([]string(f))
+}
+
 // webhookRequest is the settings of a webhook. Which of them apply depends on
 // its type: only Gogs webhooks have a content type and a secret, only Slack
 // webhooks have a channel, and Dingtalk webhooks have none of the others.
@@ -148,9 +175,10 @@ type webhookRequest struct {
 	Color       string `json:"color"`
 	// Events is "push_only", "send_everything" or "choose_events", which sends
 	// ChosenEvents.
-	Events       string        `json:"events" validate:"required,oneof=push_only send_everything choose_events"`
-	ChosenEvents webhookEvents `json:"chosenEvents"`
-	Active       bool          `json:"active"`
+	Events       string              `json:"events" validate:"required,oneof=push_only send_everything choose_events"`
+	ChosenEvents webhookEvents       `json:"chosenEvents"`
+	BranchFilter webhookBranchFilter `json:"branchFilter"`
+	Active       bool                `json:"active"`
 }
 
 type webhookResponse struct {
@@ -213,6 +241,7 @@ func getWebhook(c flamego.Context, logger *logx.Logger, w *database.Webhook) (st
 			PullRequest:  w.PullRequest,
 			Release:      w.Release,
 		}
+		settings.BranchFilter = webhookBranchFilter(w.BranchFilter)
 	}
 
 	tasks, err := database.Handle.HookTasks().ListByWebhook(c.Request().Context(), w.ID, 1, conf.Webhook.PagingNum)
@@ -274,6 +303,21 @@ func applyWebhookRequest(l i18n.Locale, w *database.Webhook, req webhookRequest)
 		return fieldError(code, "url", msg)
 	}
 
+	branchFilter, err := database.NormalizeBranchFilterPatterns([]string(req.BranchFilter))
+	if err != nil {
+		var invalid database.ErrInvalidBranchFilterPattern
+		if errors.As(err, &invalid) {
+			reason := l.Tr("repo.settings.webhook.branch_filter_reason_"+invalid.Reason,
+				"limit", strconv.Itoa(database.BranchFilterMaxPatterns),
+				"length", strconv.Itoa(database.BranchFilterMaxPatternLength))
+			msg := l.Tr("repo.settings.webhook.branch_filter_invalid",
+				"pattern", invalid.Pattern,
+				"reason", reason)
+			return fieldError(http.StatusBadRequest, "branchFilter", msg)
+		}
+		return 0, nil, errors.Wrap(err, "validate branch filter patterns")
+	}
+
 	w.URL = req.PayloadURL
 	w.IsActive = req.Active
 	w.HookEvent = &database.HookEvent{
@@ -290,6 +334,7 @@ func applyWebhookRequest(l i18n.Locale, w *database.Webhook, req webhookRequest)
 			PullRequest:  req.ChosenEvents.PullRequest,
 			Release:      req.ChosenEvents.Release,
 		},
+		BranchFilter: branchFilter,
 	}
 	switch w.HookTaskType {
 	case database.GOGS:

@@ -50,6 +50,12 @@ func createHook(c *apiContext, form createHookRequest) {
 		return
 	}
 
+	branchFilter, err := database.NormalizeBranchFilterPatterns(database.ParseBranchFilterPatterns(form.Config["branch_filter"]))
+	if err != nil {
+		c.ErrorStatus(http.StatusUnprocessableEntity, errors.New("Invalid branch filter pattern."))
+		return
+	}
+
 	if len(form.Events) == 0 {
 		form.Events = []string{"push"}
 	}
@@ -68,6 +74,7 @@ func createHook(c *apiContext, form createHookRequest) {
 			IssueComment: slices.Contains(form.Events, string(database.HookEventTypeIssueComment)),
 			PullRequest:  slices.Contains(form.Events, string(database.HookEventTypePullRequest)),
 			Release:      slices.Contains(form.Events, string(database.HookEventTypeRelease)),
+			BranchFilter: branchFilter,
 		},
 		IsActive:     form.Active,
 		HookTaskType: database.ToHookTaskType(form.Type),
@@ -126,6 +133,14 @@ func editHook(c *apiContext, form editHookRequest) {
 				return
 			}
 			w.ContentType = database.ToHookContentType(ct)
+		}
+		if raw, ok := form.Config["branch_filter"]; ok {
+			branchFilter, err := database.NormalizeBranchFilterPatterns(database.ParseBranchFilterPatterns(raw))
+			if err != nil {
+				c.ErrorStatus(http.StatusUnprocessableEntity, errors.New("Invalid branch filter pattern."))
+				return
+			}
+			w.BranchFilter = branchFilter
 		}
 
 		if w.HookTaskType == database.SLACK {

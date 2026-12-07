@@ -10,6 +10,18 @@ Gogs supports moonlanding for repository events, allowing your external services
 
 Navigate to **Settings > moonlanding** in any repository (`/:username/:reponame/settings/hooks`) to add, edit, or remove moonlanding.
 
+## Branch ref filtering
+
+A webhook can optionally restrict which branch updates produce deliveries. In the webhook settings, add one branch ref pattern per line in the **Branch ref filter** field. Patterns are glob patterns matched against the complete reference produced by the server, such as `refs/heads/release/v1`.
+
+- A pattern without the `refs/heads/` prefix is scoped to branch references, so `release/*` matches `refs/heads/release/v1` and `refs/heads/release/v2`, but not `refs/heads/main`.
+- A full pattern such as `refs/heads/release/*` is matched as written. The single `*` matches any characters except `/`, while `**` also crosses `/`.
+- An empty filter delivers every branch, which is the default and the previous behavior.
+
+The filter applies only to the `push` event and to `create` and `delete` events of branches. Tag creation and deletion, and all other selected events such as issues or pull requests, are not filtered and keep delivering as before. Events that do not match create no delivery record. Saving the settings affects events triggered afterwards; deliveries already queued keep the payload and signature they were created with.
+
+The same filter is available through the REST API as the `branch_filter` config value when creating or editing a hook, using newline or comma separated patterns.
+
 ## Supported formats
 
 Gogs currently supports three webhook payload formats:

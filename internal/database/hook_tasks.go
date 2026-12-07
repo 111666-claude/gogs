@@ -441,6 +441,11 @@ func (s *WebhooksStore) prepareHookTasks(ctx context.Context, logger *logx.Logge
 		if !w.hasEvent(event) {
 			continue
 		}
+		// The branch ref filter only narrows push and branch create/delete
+		// events. A non-matching event creates no delivery record.
+		if !w.branchRefAllowed(event, p) {
+			continue
+		}
 
 		// Use separate objects so modifications won't be made on payload on
 		// non-Gogs type hooks.

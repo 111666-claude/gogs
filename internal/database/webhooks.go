@@ -63,6 +63,12 @@ type HookEvent struct {
 	ChooseEvents   bool `json:"choose_events"`
 
 	HookEvents `json:"events"`
+
+	// BranchFilter is the optional finite list of glob patterns matched against
+	// the complete refs/heads/... ref of push and branch create/delete events.
+	// Empty means no filtering. Tags and events without a branch ref are not
+	// filtered.
+	BranchFilter []string `json:"branch_filter,omitempty"`
 }
 
 type HookStatus int

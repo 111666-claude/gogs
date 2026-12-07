@@ -43,7 +43,19 @@ export interface WebhookSettings {
   color: string;
   events: "push_only" | "send_everything" | "choose_events";
   chosenEvents: WebhookEvents;
+  // branchFilter are glob patterns matched against the full refs/heads/...
+  // ref of push and branch create/delete events. An empty list disables it.
+  branchFilter: string[];
   active: boolean;
+}
+
+// parseBranchFilterText turns the one-pattern-per-line textarea value into the
+// pattern list sent to the API, trimming whitespace and dropping empty lines.
+export function parseBranchFilterText(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
 }
 
 export interface WebhookDelivery {

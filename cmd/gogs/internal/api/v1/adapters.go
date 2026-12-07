@@ -109,18 +109,22 @@ func toRepositoryHook(w *database.Webhook) *v1types.RepositoryHook {
 		config["icon_url"] = s.IconURL
 		config["color"] = s.Color
 	}
+	if len(w.BranchFilter) > 0 {
+		config["branch_filter"] = strings.Join(w.BranchFilter, ",")
+	}
 
 	return &v1types.RepositoryHook{
 		ID:   w.ID,
 		Type: w.HookTaskType.Name(),
 		// The URL has always missed the repository link prefix, keep it as-is for
 		// compatibility.
-		URL:     fmt.Sprintf("/settings/hooks/%d", w.ID),
-		Active:  w.IsActive,
-		Config:  config,
-		Events:  w.EventsArray(),
-		Updated: w.Updated,
-		Created: w.Created,
+		URL:          fmt.Sprintf("/settings/hooks/%d", w.ID),
+		Active:       w.IsActive,
+		Config:       config,
+		Events:       w.EventsArray(),
+		BranchFilter: w.BranchFilter,
+		Updated:      w.Updated,
+		Created:      w.Created,
 	}
 }
 
