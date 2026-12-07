@@ -138,10 +138,17 @@ CREATE TABLE `hook_task` (
     `delivered` INTEGER NULL,
     `is_succeed` INTEGER NULL,
     `request_content` TEXT NULL,
-    `response_content` TEXT NULL
+    `response_content` TEXT NULL,
+    `state` INTEGER NOT NULL DEFAULT 0,
+    `attempts` INTEGER NOT NULL DEFAULT 0,
+    `max_attempts` INTEGER NOT NULL DEFAULT 0,
+    `next_retry_at` INTEGER NOT NULL DEFAULT 0,
+    `failure_reason` TEXT NULL
 );
 
 CREATE INDEX `IDX_hook_task_repo_id` ON `hook_task` (`repo_id`);
+
+CREATE INDEX `IDX_hook_task_retry_due` ON `hook_task` (`state`, `next_retry_at`);
 
 CREATE TABLE `issue` (
     `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
@@ -516,6 +523,7 @@ CREATE TABLE `webhook` (
     `hook_task_type` INTEGER NULL,
     `meta` TEXT NULL,
     `last_status` INTEGER NULL,
+    `retry_max` INTEGER NOT NULL DEFAULT 0,
     `created_unix` INTEGER NULL,
     `updated_unix` INTEGER NULL
 );

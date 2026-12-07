@@ -88,6 +88,10 @@ type Webhook struct {
 	HookTaskType HookTaskType `gorm:"size:32"`
 	Meta         string       `gorm:"type:TEXT"` // Hook-specific attributes.
 	LastStatus   HookStatus   `gorm:"size:32"`   // Last delivery status.
+	// RetryMax is the number of automatic retries after the first attempt.
+	// 0 disables automatic retries. The total attempt budget is RetryMax + 1
+	// and is snapshotted onto each HookTask when the delivery is created.
+	RetryMax int `gorm:"not null;default:0"`
 
 	Created     time.Time `json:"-" gorm:"-"`
 	CreatedUnix int64

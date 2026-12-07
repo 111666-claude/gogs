@@ -388,6 +388,7 @@ func mountWebAPIRoutes(f *flamego.Flame) {
 						f.Combo("").Get(getWebhook).Patch(bindJSON(webhookRequest{}), patchWebhook).Delete(deleteWebhook)
 						f.Post("/test", postRepoWebhookTest)
 						f.Post("/deliveries/{uuid}/redeliver", postRepoWebhookRedelivery)
+						f.Get("/failures", getWebhookFailures)
 					}, withWebhook)
 				}, withRepoWebhooks)
 			})
@@ -455,6 +456,7 @@ func mountWebAPIRoutes(f *flamego.Flame) {
 			f.Group("/settings/hooks", func() {
 				f.Combo("").Get(getWebhooks).Post(bindJSON(webhookRequest{}), postWebhook)
 				f.Combo("/{id}", withWebhook).Get(getWebhook).Patch(bindJSON(webhookRequest{}), patchWebhook).Delete(deleteWebhook)
+				f.Get("/{id}/failures", withWebhook, getWebhookFailures)
 			}, withOrgWebhooks)
 			f.Get("/members", getOrgMembers)
 			f.Combo("/members/{username}").Put(putOrgMember).Delete(deleteOrgMember)

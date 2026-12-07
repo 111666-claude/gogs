@@ -351,6 +351,33 @@ func Init(logger *logx.Logger, customConf string) error {
 		return errors.Wrap(err, "mapping [tracing] section")
 	}
 
+	normalizeWebhook()
+
 	HasRobotsTxt = osx.IsFile(filepath.Join(CustomDir(), "robots.txt"))
 	return nil
+}
+
+// defaultWebhookRetryMaxLimit is the hard cap for the per-webhook retry count
+// when the configuration does not set one.
+const defaultWebhookRetryMaxLimit = 5
+
+// normalizeWebhook fills the retry bounds for configurations written before
+// the retry settings existed, whose [webhook] section overrides the embedded
+// defaults without the new keys.
+func normalizeWebhook() {
+	if Webhook.RetryMaxLimit <= 0 {
+		Webhook.RetryMaxLimit = defaultWebhookRetryMaxLimit
+	}
+	if Webhook.RetryMax < 0 {
+		Webhook.RetryMax = 0
+	}
+	if Webhook.RetryMax > Webhook.RetryMaxLimit {
+		Webhook.RetryMax = Webhook.RetryMaxLimit
+	}
+	if Webhook.DeliverTimeout <= 0 {
+		Webhook.DeliverTimeout = 15
+	}
+	if Webhook.PagingNum <= 0 {
+		Webhook.PagingNum = 10
+	}
 }

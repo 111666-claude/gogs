@@ -148,10 +148,17 @@ CREATE TABLE "hook_task" (
     "is_succeed" boolean,
     "request_content" text,
     "response_content" text,
+    "state" integer NOT NULL DEFAULT 0,
+    "attempts" integer NOT NULL DEFAULT 0,
+    "max_attempts" integer NOT NULL DEFAULT 0,
+    "next_retry_at" bigint NOT NULL DEFAULT 0,
+    "failure_reason" text,
     CONSTRAINT "hook_task_pkey" PRIMARY KEY (id)
 );
 
 CREATE INDEX "IDX_hook_task_repo_id" ON hook_task (repo_id);
+
+CREATE INDEX "IDX_hook_task_retry_due" ON hook_task (state, next_retry_at);
 
 CREATE TABLE "issue" (
     "id" BIGSERIAL,
@@ -550,6 +557,7 @@ CREATE TABLE "webhook" (
     "hook_task_type" integer,
     "meta" text,
     "last_status" integer,
+    "retry_max" integer NOT NULL DEFAULT 0,
     "created_unix" bigint,
     "updated_unix" bigint,
     CONSTRAINT "webhook_pkey" PRIMARY KEY (id)

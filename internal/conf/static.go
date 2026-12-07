@@ -116,6 +116,12 @@ var (
 		DeliverTimeout int
 		SkipTLSVerify  bool `ini:"SKIP_TLS_VERIFY"`
 		PagingNum      int
+		// RetryMax is the default number of automatic retries a new webhook is
+		// configured with. The per-webhook value can be changed in its settings.
+		RetryMax int
+		// RetryMaxLimit is the largest number of automatic retries a single
+		// webhook may be configured with.
+		RetryMaxLimit int
 	}
 
 	// Markdown settings

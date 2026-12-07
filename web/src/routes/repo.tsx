@@ -532,15 +532,24 @@ export function createRepoRoutes(rootRoute: AnyRoute) {
     path: "/$owner/$repo/settings/hooks/$type/new",
     loader: ({ params, context }) =>
       loadSettingsPage((context as RouterContext).queryClient, params.owner, params.repo, async () => {
-        const { types } = await fetchWebhooks({ owner: params.owner, repo: params.repo });
-        if (!types.includes(params.type as WebhookType)) {
+        const list = await fetchWebhooks({ owner: params.owner, repo: params.repo });
+        if (!list.types.includes(params.type as WebhookType)) {
           // eslint-disable-next-line @typescript-eslint/only-throw-error -- `notFound()` is the documented TanStack Router signal for 404, not an Error subclass.
           throw notFound();
         }
+        return list;
       }),
     component: function RepoWebhookNew() {
       const { owner, repo, type } = repoWebhookNewRoute.useParams();
-      return <WebhookNew key={type} scope={{ owner, repo }} type={type as WebhookType} />;
+      const list = repoWebhookNewRoute.useLoaderData();
+      return (
+        <WebhookNew
+          key={type}
+          scope={{ owner, repo }}
+          type={type as WebhookType}
+          retryDefaults={{ default: list.retryMaxDefault, limit: list.retryMaxLimit }}
+        />
+      );
     },
   });
 

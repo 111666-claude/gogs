@@ -86,6 +86,10 @@ type webhookList struct {
 	Items []webhookListItem `json:"items"`
 	// Types are the kinds of webhooks the site allows to add.
 	Types []string `json:"types"`
+	// RetryMaxDefault is the retry count preselected for a new webhook.
+	RetryMaxDefault int `json:"retryMaxDefault"`
+	// RetryMaxLimit is the largest retry count the settings form offers.
+	RetryMaxLimit int `json:"retryMaxLimit"`
 }
 
 func webhookLastStatus(s database.HookStatus) string {
@@ -119,7 +123,12 @@ func getWebhooks(c flamego.Context, logger *logx.Logger, scope *webhookScope) (s
 			Active:     w.IsActive,
 		})
 	}
-	return http.StatusOK, &webhookList{Items: items, Types: conf.Webhook.Types}, nil
+	return http.StatusOK, &webhookList{
+		Items:           items,
+		Types:           conf.Webhook.Types,
+		RetryMaxDefault: database.DefaultHookRetryMax(),
+		RetryMaxLimit:   database.EffectiveHookRetryMaxLimit(),
+	}, nil
 }
 
 type webhookEvents struct {
@@ -151,6 +160,9 @@ type webhookRequest struct {
 	Events       string        `json:"events" validate:"required,oneof=push_only send_everything choose_events"`
 	ChosenEvents webhookEvents `json:"chosenEvents"`
 	Active       bool          `json:"active"`
+	// RetryMax is the number of automatic retries after the first attempt,
+	// bounded by the site configuration. 0 disables automatic retries.
+	RetryMax int `json:"retryMax"`
 }
 
 type webhookResponse struct {
@@ -161,9 +173,21 @@ type webhookResponse struct {
 
 type webhookDelivery struct {
 	UUID string `json:"uuid"`
-	// DeliveredAt is not sent while the delivery waits in the queue.
-	DeliveredAt    *time.Time        `json:"deliveredAt,omitempty"`
-	Succeeded      bool              `json:"succeeded"`
+	// DeliveredAt is not sent while the delivery waits in the queue or an
+	// attempt is in flight.
+	DeliveredAt *time.Time `json:"deliveredAt,omitempty"`
+	Succeeded   bool       `json:"succeeded"`
+	// State is the lifecycle state: pending, retrying, delivering,
+	// succeeded or failed.
+	State string `json:"state"`
+	// Attempts is the number of HTTP attempts made in the current cycle.
+	Attempts int `json:"attempts"`
+	// MaxAttempts is the total attempt budget (initial plus automatic retries).
+	MaxAttempts int `json:"maxAttempts"`
+	// NextRetryAt is when the next automatic retry is due while retrying.
+	NextRetryAt *time.Time `json:"nextRetryAt,omitempty"`
+	// FailureReason is the sanitized reason of the latest failed attempt.
+	FailureReason  string            `json:"failureReason,omitempty"`
 	URL            string            `json:"url"`
 	RequestHeaders map[string]string `json:"requestHeaders,omitempty"`
 	Payload        string            `json:"payload"`
@@ -174,8 +198,74 @@ type webhookDelivery struct {
 type webhookDetail struct {
 	ID       int64          `json:"id"`
 	Settings webhookRequest `json:"settings"`
+	// RetryMaxLimit is the largest retry count the settings form offers.
+	RetryMaxLimit int `json:"retryMaxLimit"`
 	// Deliveries are the most recent deliveries, newest first.
 	Deliveries []webhookDelivery `json:"deliveries"`
+}
+
+// webhookFailure is the safe projection of a terminal failed delivery for
+// the queryable failure queue. It never carries the payload, signature or
+// request/response bodies.
+type webhookFailure struct {
+	UUID          string     `json:"uuid"`
+	EventType     string     `json:"eventType"`
+	Attempts      int        `json:"attempts"`
+	MaxAttempts   int        `json:"maxAttempts"`
+	FailureReason string     `json:"failureReason"`
+	FailedAt      *time.Time `json:"failedAt,omitempty"`
+	URL           string     `json:"url"`
+}
+
+type webhookFailureList struct {
+	Items []webhookFailure `json:"items"`
+}
+
+// toWebhookDelivery maps a stored delivery row to the history response.
+func toWebhookDelivery(t *database.HookTask) webhookDelivery {
+	d := webhookDelivery{
+		UUID:           t.UUID,
+		Succeeded:      t.IsSucceed,
+		State:          t.State.Name(),
+		Attempts:       t.Attempts,
+		MaxAttempts:    t.MaxAttempts,
+		FailureReason:  t.FailureReason,
+		URL:            t.URL,
+		Payload:        t.PayloadContent,
+		RequestHeaders: nil,
+	}
+	if t.Delivered > 0 && t.State != database.HookTaskStateDelivering && t.State != database.HookTaskStatePending {
+		at := time.Unix(0, t.Delivered)
+		d.DeliveredAt = &at
+	}
+	if t.NextRetryAt > 0 {
+		next := time.Unix(0, t.NextRetryAt)
+		d.NextRetryAt = &next
+	}
+	if t.RequestInfo != nil {
+		d.RequestHeaders = t.RequestInfo.Headers
+	}
+	if t.ResponseInfo != nil {
+		d.Response = &webhookResponse{Status: t.ResponseInfo.Status, Headers: t.ResponseInfo.Headers, Body: t.ResponseInfo.Body}
+	}
+	return d
+}
+
+// toWebhookFailure maps a terminal failure projection to the queue response.
+func toWebhookFailure(f *database.HookFailure) webhookFailure {
+	out := webhookFailure{
+		UUID:          f.UUID,
+		EventType:     string(f.EventType),
+		Attempts:      f.Attempts,
+		MaxAttempts:   f.MaxAttempts,
+		FailureReason: f.FailureReason,
+		URL:           f.URL,
+	}
+	if f.FailedAt > 0 {
+		at := time.Unix(0, f.FailedAt)
+		out.FailedAt = &at
+	}
+	return out
 }
 
 func getWebhook(c flamego.Context, logger *logx.Logger, w *database.Webhook) (statusCode int, resp any, err error) {
@@ -184,6 +274,7 @@ func getWebhook(c flamego.Context, logger *logx.Logger, w *database.Webhook) (st
 		PayloadURL: w.URL,
 		Active:     w.IsActive,
 		Events:     "push_only",
+		RetryMax:   w.RetryMax,
 	}
 	if w.HookTaskType == database.GOGS {
 		settings.ContentType = w.ContentType.Name()
@@ -222,20 +313,30 @@ func getWebhook(c flamego.Context, logger *logx.Logger, w *database.Webhook) (st
 	}
 	deliveries := make([]webhookDelivery, 0, len(tasks))
 	for _, t := range tasks {
-		d := webhookDelivery{UUID: t.UUID, Succeeded: t.IsSucceed, URL: t.URL, Payload: t.PayloadContent}
-		if t.IsDelivered {
-			at := time.Unix(0, t.Delivered)
-			d.DeliveredAt = &at
-		}
-		if t.RequestInfo != nil {
-			d.RequestHeaders = t.RequestInfo.Headers
-		}
-		if t.ResponseInfo != nil {
-			d.Response = &webhookResponse{Status: t.ResponseInfo.Status, Headers: t.ResponseInfo.Headers, Body: t.ResponseInfo.Body}
-		}
-		deliveries = append(deliveries, d)
+		deliveries = append(deliveries, toWebhookDelivery(t))
 	}
-	return http.StatusOK, &webhookDetail{ID: w.ID, Settings: settings, Deliveries: deliveries}, nil
+	return http.StatusOK, &webhookDetail{
+		ID:            w.ID,
+		Settings:      settings,
+		RetryMaxLimit: database.EffectiveHookRetryMaxLimit(),
+		Deliveries:    deliveries,
+	}, nil
+}
+
+// getWebhookFailures returns the terminal failed deliveries of a webhook as
+// the queryable failure queue. The projection contains no payload or secret.
+func getWebhookFailures(c flamego.Context, logger *logx.Logger, w *database.Webhook) (statusCode int, resp any, err error) {
+	page, _ := strconv.Atoi(c.Query("page"))
+	failures, err := database.Handle.HookTasks().ListFailures(c.Request().Context(), w.ID, page, conf.Webhook.PagingNum)
+	if err != nil {
+		logger.Error("Failed to list failed hook deliveries", "webhookID", w.ID, "error", err)
+		return http.StatusInternalServerError, nil, errors.Wrap(err, "list failed deliveries")
+	}
+	items := make([]webhookFailure, 0, len(failures))
+	for _, f := range failures {
+		items = append(items, toWebhookFailure(f))
+	}
+	return http.StatusOK, &webhookFailureList{Items: items}, nil
 }
 
 // validateWebhookURL returns the status code and the message for a payload
@@ -273,9 +374,13 @@ func applyWebhookRequest(l i18n.Locale, w *database.Webhook, req webhookRequest)
 	if code, msg := validateWebhookURL(l, req.PayloadURL); code != http.StatusOK {
 		return fieldError(code, "url", msg)
 	}
+	if req.RetryMax < 0 || req.RetryMax > database.EffectiveHookRetryMaxLimit() {
+		return fieldError(http.StatusBadRequest, "retryMax", l.Tr("repo::settings.webhook.retry_max_invalid", "limit", database.EffectiveHookRetryMaxLimit()))
+	}
 
 	w.URL = req.PayloadURL
 	w.IsActive = req.Active
+	w.RetryMax = database.NormalizeHookRetryMax(req.RetryMax)
 	w.HookEvent = &database.HookEvent{
 		PushOnly:       req.Events == "push_only",
 		SendEverything: req.Events == "send_everything",
@@ -467,22 +572,28 @@ func postRepoWebhookTest(c flamego.Context, logger *logx.Logger, viewer *databas
 	return http.StatusNoContent, nil, nil
 }
 
-// postRepoWebhookRedelivery queues a past delivery of the webhook of a
-// repository again.
-func postRepoWebhookRedelivery(c flamego.Context, logger *logx.Logger, rc *repoAdminContext, w *database.Webhook) (statusCode int, resp any, err error) {
-	task, err := database.Handle.HookTasks().GetByUUID(c.Request().Context(), w.ID, c.Param("uuid"))
+// postRepoWebhookRedelivery starts one controlled redelivery of a past
+// delivery of the webhook of a repository. The claim is a conditional update
+// on the delivery row, so two concurrent clicks compete for one claim and
+// never create two delivery cycles.
+func postRepoWebhookRedelivery(c flamego.Context, logger *logx.Logger, l i18n.Locale, rc *repoAdminContext, w *database.Webhook) (statusCode int, resp any, err error) {
+	task, err := database.Handle.HookTasks().ClaimRedelivery(
+		c.Request().Context(), w.ID, c.Param("uuid"), database.NormalizeHookRetryMax(w.RetryMax)+1,
+	)
 	if err != nil {
 		if database.IsHookTaskNotExist(err) {
 			return http.StatusNotFound, nil, errors.New("delivery does not exist")
 		}
-		logger.Error("Failed to get delivery", "deliveryUUID", c.Param("uuid"), "webhookID", w.ID, "error", err)
-		return http.StatusInternalServerError, nil, errors.Wrap(err, "get delivery")
+		if errors.Is(err, database.ErrHookTaskRedeliveryInProgress) {
+			return http.StatusConflict, nil, errors.New(l.Tr("repo::settings.webhook.redelivery_in_progress"))
+		}
+		logger.Error("Failed to claim hook task redelivery", "deliveryUUID", c.Param("uuid"), "webhookID", w.ID, "error", err)
+		return http.StatusInternalServerError, nil, errors.Wrap(err, "claim redelivery")
 	}
-	task.IsDelivered = false
-	if err = database.Handle.HookTasks().Update(c.Request().Context(), task); err != nil {
-		logger.Error("Failed to update delivery", "hookTaskID", task.ID, "webhookID", w.ID, "error", err)
-		return http.StatusInternalServerError, nil, errors.Wrap(err, "update delivery")
+	repoID := task.RepoID
+	if repoID == 0 {
+		repoID = rc.Repo.ID
 	}
-	go database.HookQueue.Add(rc.Repo.ID)
+	go database.HookQueue.Add(repoID)
 	return http.StatusNoContent, nil, nil
 }

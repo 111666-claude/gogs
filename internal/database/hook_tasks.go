@@ -30,6 +30,13 @@ import (
 
 var HookQueue = sync.NewUniqueQueue(1000)
 
+// hookLocalNetworkAllowlist returns the hostnames allowed to bypass the
+// local-network SSRF block for webhook targets. It is a variable so tests can
+// allow the loopback addresses of their httptest receivers.
+var hookLocalNetworkAllowlist = func() []string {
+	return conf.Security.LocalNetworkAllowlist
+}
+
 var failedHookDeliveries atomic.Int64
 
 // FailedHookDeliveries returns how many deliveries of webhooks failed since
@@ -121,6 +128,18 @@ type HookTask struct {
 	IsDelivered              bool
 	Delivered                int64
 	DeliveredString          string `json:"-" gorm:"-"`
+
+	// Retry lifecycle. State drives the bounded automatic retry plan; the
+	// boolean history fields below stay in sync for the delivery history UI.
+	State         HookTaskState `gorm:"not null;default:0;index:IDX_hook_task_retry_due,priority:1"`
+	Attempts      int           `gorm:"not null;default:0"`
+	MaxAttempts   int           `gorm:"not null;default:0"`
+	NextRetryAt   int64         `gorm:"not null;default:0;index:IDX_hook_task_retry_due,priority:2"`
+	FailureReason string        `gorm:"type:TEXT"`
+
+	// deliveryErr is the transport error of the latest attempt, used to
+	// derive the sanitized FailureReason. It is never persisted or served.
+	deliveryErr error `json:"-" gorm:"-"`
 
 	// History info.
 	IsSucceed       bool
@@ -220,10 +239,12 @@ func (t *HookTask) deliver(ctx context.Context, logger *logx.Logger, webhooks *W
 
 	payloadURL, err := url.Parse(t.URL)
 	if err != nil {
+		t.deliveryErr = err
 		t.ResponseInfo.Body = fmt.Sprintf("Cannot parse payload URL: %v", err)
 		return
 	}
-	if netx.IsBlockedLocalHostname(payloadURL.Hostname(), conf.Security.LocalNetworkAllowlist) {
+	if netx.IsBlockedLocalHostname(payloadURL.Hostname(), hookLocalNetworkAllowlist()) {
+		t.deliveryErr = errors.New("payload URL resolved to a local network address that is implicitly blocked")
 		t.ResponseInfo.Body = "Payload URL resolved to a local network address that is implicitly blocked."
 		return
 	}
@@ -237,6 +258,7 @@ func (t *HookTask) deliver(ctx context.Context, logger *logx.Logger, webhooks *W
 	}
 	req, err := http.NewRequest(http.MethodPost, t.URL, strings.NewReader(body))
 	if err != nil {
+		t.deliveryErr = err
 		t.ResponseInfo.Body = fmt.Sprintf("Cannot create request: %v", err)
 		return
 	}
@@ -255,7 +277,7 @@ func (t *HookTask) deliver(ctx context.Context, logger *logx.Logger, webhooks *W
 	}
 
 	client := &http.Client{
-		Timeout: time.Duration(conf.Webhook.DeliverTimeout) * time.Second,
+		Timeout: hookHTTPTimeout(),
 		Transport: &http.Transport{
 			TLSClientConfig:   &tls.Config{InsecureSkipVerify: conf.Webhook.SkipTLSVerify},
 			DisableKeepAlives: true,
@@ -269,6 +291,7 @@ func (t *HookTask) deliver(ctx context.Context, logger *logx.Logger, webhooks *W
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		t.deliveryErr = err
 		t.ResponseInfo.Body = fmt.Sprintf("Delivery: %v", err)
 		return
 	}
@@ -283,34 +306,59 @@ func (t *HookTask) deliver(ctx context.Context, logger *logx.Logger, webhooks *W
 
 	p, err := io.ReadAll(resp.Body)
 	if err != nil {
+		t.deliveryErr = err
 		t.ResponseInfo.Body = fmt.Sprintf("read body: %s", err)
 		return
 	}
 	t.ResponseInfo.Body = string(p)
 }
 
-// DeliverHooks delivers the deliveries that have not been made, and then
-// those of each repository that is queued.
+// DeliverHooks delivers the deliveries that are due, and then those of each
+// repository that is queued. A background sweep wakes the queue when a
+// backoff retry becomes due.
 //
 // TODO: shoot more hooks at same time.
 func DeliverHooks(logger *logx.Logger) {
 	ctx := context.Background()
 	webhooks, hookTasks := Handle.Webhooks(), Handle.HookTasks()
 	deliver := func(repoID int64) {
-		tasks, err := hookTasks.listUndelivered(ctx, repoID)
+		tasks, err := hookTasks.listDue(ctx, repoID, time.Now().UnixNano())
 		if err != nil {
-			logger.Error("Failed to list undelivered hook tasks", "repoID", repoID, "error", err)
+			logger.Error("Failed to list due hook tasks", "repoID", repoID, "error", err)
 			return
 		}
 		for _, t := range tasks {
-			t.deliver(ctx, logger, webhooks)
-			if err = hookTasks.Update(ctx, t); err != nil {
-				logger.Error("Failed to update hook task", "hookTaskID", t.ID, "error", err)
+			attempted, err := hookTasks.DeliverTask(ctx, logger, webhooks, t)
+			if err != nil {
+				logger.Error("Failed to deliver hook task", "hookTaskID", t.ID, "repoID", repoID, "error", err)
+			}
+			if !attempted {
+				logger.Debug("Hook task was claimed by another cycle", "hookTaskID", t.ID)
 			}
 		}
 	}
 
+	// The startup sweep also recovers retries whose backoff elapsed while the
+	// process was down, and deliveries left queued by a crashed process.
 	deliver(0)
+
+	// Wake the per-repository queue when scheduled retries become due. The
+	// sweep only signals; the single queue consumer below performs attempts,
+	// so delivery of one process stays serialized.
+	go func() {
+		ticker := time.NewTicker(hookRetrySweepInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			repoIDs, err := hookTasks.listDueRetryRepoIDs(ctx, time.Now().UnixNano())
+			if err != nil {
+				logger.Error("Failed to list due hook retries", "error", err)
+				continue
+			}
+			for _, repoID := range repoIDs {
+				HookQueue.Add(repoID)
+			}
+		}
+	}()
 
 	// Start listening on new hook requests.
 	for repoID := range HookQueue.Queue() {
@@ -487,6 +535,9 @@ func (s *WebhooksStore) prepareHookTasks(ctx context.Context, logger *logx.Logge
 			ContentType:    w.ContentType,
 			EventType:      event,
 			IsSSL:          w.IsSSL,
+			// Snapshot the retry budget so later changes to the hook settings
+			// do not alter a delivery already in its retry plan.
+			MaxAttempts: w.RetryMax + 1,
 		}).Error
 		if err != nil {
 			return errors.Wrap(err, "create hook task")

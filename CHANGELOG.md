@@ -6,6 +6,7 @@ All notable changes to Gogs are documented in this file.
 
 ### Added
 
+- Repository and organization webhooks can be configured with bounded automatic retries. Temporary failures such as HTTP 503 or delivery timeouts are retried on an exponential backoff schedule, and deliveries that exhaust the retry budget stay in a queryable failure queue with a sanitized reason that never includes the payload or secret. A manual redelivery is claimed atomically so a double click starts only one delivery cycle, and deleting a webhook invalidates its pending retries.
 - Mermaid diagrams render in wiki pages, issues, comments and release notes, not only in Markdown files. [#8620](https://github.com/gogs/gogs/pull/8620)
 - Markdown supports GitHub alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]` and `> [!CAUTION]`) and footnotes. [#8519](https://github.com/gogs/gogs/pull/8519)
 - Headings in rendered Markdown have stable ids like GitHub's, e.g., `user-content-getting-started`, so links to sections also work in API output and outside the web interface. [#8519](https://github.com/gogs/gogs/pull/8519)

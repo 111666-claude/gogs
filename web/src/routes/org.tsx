@@ -246,15 +246,24 @@ export function createOrgRoutes(rootRoute: AnyRoute) {
     path: "/org/$org/settings/hooks/$type/new",
     loader: ({ params, context }) =>
       loadOwnerPage(context, params.org, async () => {
-        const { types } = await fetchWebhooks({ org: params.org });
-        if (!types.includes(params.type as WebhookType)) {
+        const list = await fetchWebhooks({ org: params.org });
+        if (!list.types.includes(params.type as WebhookType)) {
           // eslint-disable-next-line @typescript-eslint/only-throw-error -- `notFound()` is the documented TanStack Router signal for 404, not an Error subclass.
           throw notFound();
         }
+        return list;
       }),
     component: function OrgWebhookNew() {
       const { org, type } = webhookNewRoute.useParams();
-      return <WebhookNew key={type} scope={{ org }} type={type as WebhookType} />;
+      const list = webhookNewRoute.useLoaderData();
+      return (
+        <WebhookNew
+          key={type}
+          scope={{ org }}
+          type={type as WebhookType}
+          retryDefaults={{ default: list.retryMaxDefault, limit: list.retryMaxLimit }}
+        />
+      );
     },
   });
 

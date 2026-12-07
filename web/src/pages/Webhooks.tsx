@@ -1,6 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
 import { Link, useNavigate, useRouter } from "@tanstack/react-router";
-import { CircleCheck, CircleDashed, Pencil, RefreshCw, Send, TriangleAlert } from "lucide-react";
+import { CircleCheck, CircleDashed, Clock, Pencil, RefreshCw, Send, TriangleAlert } from "lucide-react";
 import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { webContext } from "@/lib/context";
+import { LoaderResponseError } from "@/lib/loader-error";
 import { formErrors } from "@/lib/queries/request";
 import {
   type WebhookDelivery,
@@ -217,15 +218,33 @@ const NEW_SETTINGS: Omit<WebhookSettings, "type"> = {
     release: false,
   },
   active: true,
+  retryMax: 3,
 };
+
+// RetryDefaults are the server-provided bounds and preselection for a new
+// webhook. The edit page passes the saved value and the detail limit.
+type RetryDefaults = { default: number; limit: number };
 
 // WebhookForm adds a webhook of a kind, or changes one when `hook` is given.
 // The fields shown depend on the kind of the webhook.
-function WebhookForm({ scope, type, hook }: { scope: WebhookScope; type: WebhookType; hook?: WebhookDetail }) {
+function WebhookForm({
+  scope,
+  type,
+  hook,
+  retryDefaults,
+}: {
+  scope: WebhookScope;
+  type: WebhookType;
+  hook?: WebhookDetail;
+  retryDefaults?: RetryDefaults;
+}) {
   const { t } = useTranslation();
   const router = useRouter();
   const navigate = useNavigate();
-  const [form, setForm] = useState<WebhookSettings>(() => hook?.settings ?? { ...NEW_SETTINGS, type });
+  const retryLimit = hook?.retryMaxLimit ?? retryDefaults?.limit ?? 5;
+  const [form, setForm] = useState<WebhookSettings>(
+    () => hook?.settings ?? { ...NEW_SETTINGS, type, retryMax: retryDefaults?.default ?? NEW_SETTINGS.retryMax },
+  );
   const save = useMutation({
     mutationFn: async () => {
       if (hook) await updateWebhook(scope, hook.id, form);
@@ -357,6 +376,29 @@ function WebhookForm({ scope, type, hook }: { scope: WebhookScope; type: Webhook
             </>
           ) : null}
 
+          <FormField
+            id="retryMax"
+            label={t("repo.settings.webhook.retry_max")}
+            helper={t("repo.settings.webhook.retry_max_desc")}
+            invalid={false}
+          >
+            <Select value={String(form.retryMax)} onValueChange={(value) => set({ retryMax: Number(value) })}>
+              <SelectTrigger id="retryMax" className="w-full sm:w-64">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="0">{t("repo.settings.webhook.retry_max_off")}</SelectItem>
+                {Array.from({ length: retryLimit }, (_, i) => i + 1).map((n) => (
+                  <SelectItem key={n} value={String(n)}>
+                    {n === 1
+                      ? t("repo.settings.webhook.retry_max_one")
+                      : t("repo.settings.webhook.retry_max_other", { count: n })}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </FormField>
+
           <div
             role="radiogroup"
             aria-labelledby="events-label"
@@ -446,12 +488,20 @@ function FormHeading({ type, title }: { type: WebhookType; title: string }) {
 }
 
 // WebhookNew adds a webhook of a kind.
-export function WebhookNew({ scope, type }: { scope: WebhookScope; type: WebhookType }) {
+export function WebhookNew({
+  scope,
+  type,
+  retryDefaults,
+}: {
+  scope: WebhookScope;
+  type: WebhookType;
+  retryDefaults?: RetryDefaults;
+}) {
   const { t } = useTranslation();
   return (
     <WebhooksLayout scope={scope}>
       <FormHeading type={type} title={`${t("repo.settings.add_webhook")} (${WEBHOOK_TYPES[type].name})`} />
-      <WebhookForm scope={scope} type={type} />
+      <WebhookForm scope={scope} type={type} retryDefaults={retryDefaults} />
     </WebhooksLayout>
   );
 }
@@ -463,14 +513,17 @@ export function WebhookEdit({ scope, hook }: { scope: WebhookScope; hook: Webhoo
   const { t } = useTranslation();
   const router = useRouter();
   const canDeliver = !("org" in scope);
-  const queued = hook.deliveries.some((d) => !d.deliveredAt);
+  const activeDeliveries = hook.deliveries.some(
+    (d) => d.state === "pending" || d.state === "delivering" || d.state === "retrying",
+  );
 
-  // Queued deliveries are sent within seconds, so check back until they are.
+  // Retries and redeliveries change status over time, so check back until
+  // every delivery reaches a terminal state.
   useEffect(() => {
-    if (!queued) return;
-    const timer = setTimeout(() => void router.invalidate(), 3000);
-    return () => clearTimeout(timer);
-  }, [queued, hook, router]);
+    if (!activeDeliveries) return;
+    const timer = setInterval(() => void router.invalidate(), 4000);
+    return () => clearInterval(timer);
+  }, [activeDeliveries, hook, router]);
 
   const test = useMutation({
     mutationFn: () => testWebhook(scope, hook.id),
@@ -484,7 +537,12 @@ export function WebhookEdit({ scope, hook }: { scope: WebhookScope; hook: Webhoo
   return (
     <WebhooksLayout scope={scope}>
       <FormHeading type={hook.settings.type} title={t("repo.settings.update_webhook")} />
-      <WebhookForm scope={scope} type={hook.settings.type} hook={hook} />
+      <WebhookForm
+        scope={scope}
+        type={hook.settings.type}
+        hook={hook}
+        retryDefaults={{ default: hook.settings.retryMax, limit: hook.retryMaxLimit }}
+      />
 
       <section className="mt-10 border-t border-(--color-border) pt-6">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -571,10 +629,26 @@ function DeliveryRow({
       toast.success(t("repo.settings.webhook.redelivery_success", { uuid: delivery.uuid }));
       await router.invalidate();
     },
-    onError: (err) => toastError(err),
+    onError: (err) => {
+      // A 409 means another redelivery of this event is already running;
+      // refresh so the row shows that cycle instead of offering a stale state.
+      if (err instanceof LoaderResponseError && err.status === 409) {
+        void router.invalidate();
+      }
+      toastError(err);
+    },
   });
-  const queued = !delivery.deliveredAt;
-  const status = queued ? "none" : delivery.succeeded ? "succeeded" : "failed";
+  const inProgress = delivery.state === "pending" || delivery.state === "delivering";
+  const statusKind: DeliveryStatusKind =
+    delivery.state === "succeeded"
+      ? "succeeded"
+      : delivery.state === "failed"
+        ? "failed"
+        : delivery.state === "retrying"
+          ? "retrying"
+          : delivery.state === "delivering"
+            ? "delivering"
+            : "none";
   const response = delivery.response;
 
   return (
@@ -582,7 +656,7 @@ function DeliveryRow({
       <details className="group">
         <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 rounded-sm py-3 outline-none focus-visible:ring-2 focus-visible:ring-(--color-ring) [&::-webkit-details-marker]:hidden">
           <span className="flex min-w-0 flex-1 basis-56 items-center gap-2.5">
-            <DeliveryStatus status={status} />
+            <DeliveryStatus status={statusKind} />
             <span className="min-w-0 font-mono text-xs wrap-anywhere text-(--color-primary) group-open:font-semibold">
               {delivery.uuid}
             </span>
@@ -594,16 +668,17 @@ function DeliveryRow({
           </span>
         </summary>
         <div className="flex flex-col gap-4 pb-4">
+          <RetryStatusNote delivery={delivery} />
           {canRedeliver ? (
             <div>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={redeliver.isPending || queued}
+                disabled={redeliver.isPending || inProgress}
                 onClick={() => redeliver.mutate()}
               >
-                <RefreshCw className="size-3.5" aria-hidden />
+                <RefreshCw className={`size-3.5 ${redeliver.isPending ? "animate-spin" : ""}`} aria-hidden />
                 {t("repo.settings.webhook.redelivery")}
               </Button>
             </div>
@@ -667,7 +742,61 @@ function DeliveryRow({
   );
 }
 
-function DeliveryStatus({ status }: { status: "succeeded" | "failed" | "none" }) {
+// RetryStatusNote makes the retry lifecycle and the sanitized failure reason
+// visible as text, so status is never carried by color or icon alone.
+function RetryStatusNote({ delivery }: { delivery: WebhookDelivery }) {
+  const { t } = useTranslation();
+  if (delivery.state === "retrying") {
+    return (
+      <div
+        role="status"
+        className="flex flex-col gap-1 rounded-md border border-(--color-primary)/30 bg-(--color-primary)/5 px-3 py-2 text-sm"
+      >
+        <span className="flex items-center gap-2 font-medium">
+          <Clock className="size-4 shrink-0 text-(--color-primary)" aria-hidden />
+          {t("repo.settings.webhook.retry_scheduled", {
+            attempts: delivery.attempts,
+            max: delivery.maxAttempts,
+            time: delivery.nextRetryAt ? DATE_TIME_FMT.format(new Date(delivery.nextRetryAt)) : "",
+          })}
+        </span>
+        {delivery.failureReason ? (
+          <span className="flex items-start gap-2 text-(--color-muted-foreground)">
+            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-(--color-destructive)" aria-hidden />
+            <span className="wrap-anywhere">{delivery.failureReason}</span>
+          </span>
+        ) : null}
+      </div>
+    );
+  }
+  if (delivery.state === "failed") {
+    return (
+      <div
+        role="alert"
+        className="flex flex-col gap-1 rounded-md border border-(--color-destructive)/30 bg-(--color-destructive)/5 px-3 py-2 text-sm"
+      >
+        <span className="flex items-center gap-2 font-medium text-(--color-destructive)">
+          <TriangleAlert className="size-4 shrink-0" aria-hidden />
+          {t("repo.settings.webhook.retry_exhausted", { max: delivery.maxAttempts })}
+        </span>
+        {delivery.failureReason ? <span className="wrap-anywhere">{delivery.failureReason}</span> : null}
+      </div>
+    );
+  }
+  if (delivery.state === "succeeded" && delivery.attempts > 1) {
+    return (
+      <p className="flex items-center gap-2 text-sm text-(--color-success)">
+        <CircleCheck className="size-4 shrink-0" aria-hidden />
+        {t("repo.settings.webhook.retry_succeeded_after", { attempts: delivery.attempts })}
+      </p>
+    );
+  }
+  return null;
+}
+
+type DeliveryStatusKind = "succeeded" | "failed" | "none" | "retrying" | "delivering";
+
+function DeliveryStatus({ status }: { status: DeliveryStatusKind }) {
   const { t } = useTranslation();
   if (status === "succeeded") {
     return (
@@ -684,6 +813,24 @@ function DeliveryStatus({ status }: { status: "succeeded" | "failed" | "none" })
         role="img"
         aria-label={t("repo.settings.webhook.delivery_failed")}
         className="size-4 shrink-0 text-(--color-destructive)"
+      />
+    );
+  }
+  if (status === "retrying") {
+    return (
+      <Clock
+        role="img"
+        aria-label={t("repo.settings.webhook.retry_status")}
+        className="size-4 shrink-0 text-(--color-primary)"
+      />
+    );
+  }
+  if (status === "delivering") {
+    return (
+      <RefreshCw
+        role="img"
+        aria-label={t("repo.settings.webhook.delivery_in_progress")}
+        className="size-4 shrink-0 animate-spin text-(--color-primary)"
       />
     );
   }

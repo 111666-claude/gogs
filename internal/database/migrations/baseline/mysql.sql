@@ -131,8 +131,14 @@ CREATE TABLE `hook_task` (
   `is_succeed` tinyint(1) DEFAULT NULL,
   `request_content` text DEFAULT NULL,
   `response_content` text DEFAULT NULL,
+  `state` int NOT NULL DEFAULT 0,
+  `attempts` int NOT NULL DEFAULT 0,
+  `max_attempts` int NOT NULL DEFAULT 0,
+  `next_retry_at` bigint NOT NULL DEFAULT 0,
+  `failure_reason` text,
   PRIMARY KEY (`id`),
-  KEY `IDX_hook_task_repo_id` (`repo_id`)
+  KEY `IDX_hook_task_repo_id` (`repo_id`),
+  KEY `IDX_hook_task_retry_due` (`state`,`next_retry_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 ROW_FORMAT=DYNAMIC;
 
 CREATE TABLE `issue` (
@@ -504,6 +510,7 @@ CREATE TABLE `webhook` (
   `hook_task_type` int DEFAULT NULL,
   `meta` text DEFAULT NULL,
   `last_status` int DEFAULT NULL,
+  `retry_max` int NOT NULL DEFAULT 0,
   `created_unix` bigint DEFAULT NULL,
   `updated_unix` bigint DEFAULT NULL,
   PRIMARY KEY (`id`)
