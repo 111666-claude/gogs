@@ -1,6 +1,6 @@
 import { useMutation, useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { BookOpen, FileText, Pencil, Plus } from "lucide-react";
+import { AlertTriangle, BookOpen, FileText, Pencil, Plus } from "lucide-react";
 import { type FormEvent, type ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -17,13 +17,14 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { usePageTitle } from "@/lib/page-title";
 import {
   type RepoCloneLinks,
+  type RepoWikiConflict,
   type RepoWikiData,
   type RepoWikiPagesData,
   deleteRepoWikiPage,
   repoHeaderQuery,
   saveRepoWikiPage,
 } from "@/lib/queries/repo";
-import { formErrors } from "@/lib/queries/request";
+import { FormError, formErrors } from "@/lib/queries/request";
 import { formatAbsoluteTime, formatRelativeTime } from "@/lib/relative-time";
 import { cn } from "@/lib/utils";
 
@@ -164,7 +165,7 @@ export function RepoWiki({ owner, name, data }: { owner: string; name: string; d
                     description={t("repo.wiki.delete_page_notice_1")
                       .replace(/<\/?code>/g, "")
                       .replace("{name}", () => page.name)}
-                    action={() => deleteRepoWikiPage(owner, name, page.name)}
+                    action={() => deleteRepoWikiPage(owner, name, page.name, page.revision)}
                     onDone={async () => {
                       toast.success(t("repo.wiki.delete_page_success"));
                       await navigate({ to: "/$owner/$repo/wiki", params: { owner, repo: name } });
@@ -290,6 +291,90 @@ export function RepoWikiPages({ owner, name, data }: { owner: string; name: stri
   );
 }
 
+// wikiConflictOf returns the latest page state of a stale-revision refusal.
+function wikiConflictOf(error: Error | null): RepoWikiConflict | null {
+  if (!(error instanceof FormError) || error.status !== 409) return null;
+  const body = error.body;
+  if (typeof body.revision !== "string" || typeof body.name !== "string") return null;
+  return {
+    revision: body.revision,
+    name: body.name,
+    content: typeof body.content === "string" ? body.content : undefined,
+    deleted: body.deleted === true,
+  };
+}
+
+// WikiConflictPanel shows the latest revision and content a stale save was
+// refused against, and lets the editor load that version to merge manually.
+function WikiConflictPanel({
+  owner,
+  name,
+  conflict,
+  message,
+  onLoadLatest,
+}: {
+  owner: string;
+  name: string;
+  conflict: RepoWikiConflict;
+  message: string;
+  onLoadLatest: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <section
+      role="alert"
+      aria-live="assertive"
+      className="flex flex-col gap-3 rounded-md border border-(--color-destructive) bg-(--color-destructive)/10 p-4 text-sm"
+    >
+      <div className="flex items-start gap-2">
+        <AlertTriangle className="mt-0.5 size-4 shrink-0 text-(--color-destructive)" aria-hidden />
+        <div className="min-w-0">
+          <h2 className="font-semibold text-(--color-destructive)">{t("repo.wiki.conflict_heading")}</h2>
+          <p className="mt-1 text-foreground">{message}</p>
+        </div>
+      </div>
+      {conflict.deleted ? (
+        <div className="flex flex-wrap gap-2">
+          <Button asChild size="sm" variant="outline">
+            <Link to="/$owner/$repo/wiki" params={{ owner, repo: name }}>
+              {t("repo.wiki.conflict_back_to_wiki")}
+            </Link>
+          </Button>
+        </div>
+      ) : (
+        <>
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-(--color-muted-foreground)">
+            <span>
+              {t("repo.wiki.conflict_latest_revision")}:{" "}
+              <code className="break-all text-foreground">{conflict.revision.slice(0, 12)}</code>
+            </span>
+            <span aria-hidden>·</span>
+            <span>
+              {t("repo.wiki.page_title")}: <strong className="text-foreground">{conflict.name}</strong>
+            </span>
+          </p>
+          <div className="min-w-0">
+            <p className="mb-1 font-medium">{t("repo.wiki.conflict_latest_content")}</p>
+            <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border border-(--color-border) bg-(--color-surface) p-3 text-xs leading-5">
+              {conflict.content ?? ""}
+            </pre>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="sm" onClick={onLoadLatest}>
+              {t("repo.wiki.conflict_load_latest")}
+            </Button>
+            <Button asChild size="sm" variant="outline">
+              <Link to="/$owner/$repo/wiki/$page" params={{ owner, repo: name, page: conflict.name }}>
+                {t("repo.wiki.conflict_open_latest")}
+              </Link>
+            </Button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 // RepoWikiEditor is the form to create a page, or to change one when `page`
 // is given.
 export function RepoWikiEditor({
@@ -300,7 +385,7 @@ export function RepoWikiEditor({
 }: {
   owner: string;
   name: string;
-  page?: { name: string; content: string };
+  page?: { name: string; content: string; revision: string };
   // defaultTitle names a new page, e.g., "Home" for the first page.
   defaultTitle?: string;
 }) {
@@ -309,16 +394,45 @@ export function RepoWikiEditor({
   const [title, setTitle] = useState(page?.name ?? defaultTitle);
   const [content, setContent] = useState(page?.content ?? "");
   const [message, setMessage] = useState("");
+  // baseName and revision identify the page version this form was loaded from.
+  // They move to the conflict's current page when the editor loads the latest.
+  const [baseName, setBaseName] = useState(page?.name ?? "");
+  const [revision, setRevision] = useState(page?.revision ?? "");
+  const [conflict, setConflict] = useState<RepoWikiConflict | null>(null);
   const save = useMutation({
-    mutationFn: () => saveRepoWikiPage(owner, name, { oldTitle: page?.name, title, content, message }),
+    mutationFn: () =>
+      saveRepoWikiPage(owner, name, {
+        oldTitle: page ? baseName : undefined,
+        title,
+        content,
+        message,
+        revision: page ? revision || undefined : undefined,
+      }),
     onSuccess: (saved) => navigate({ to: "/$owner/$repo/wiki/$page", params: { owner, repo: name, page: saved } }),
+    onError: (err) => {
+      const next = wikiConflictOf(err);
+      if (next) setConflict(next);
+    },
   });
-  const { fields, formError } = formErrors(save.error);
+  const { fields, formError } = formErrors(conflict ? null : save.error);
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
+    setConflict(null);
     save.mutate();
   };
+  const loadLatest = () => {
+    if (!conflict) return;
+    setTitle(conflict.name);
+    setBaseName(conflict.name);
+    setRevision(conflict.revision);
+    if (conflict.content !== undefined) setContent(conflict.content);
+    setConflict(null);
+    // The refusal is no longer the current error once the latest version is
+    // loaded; the next save uses the new revision.
+    save.reset();
+  };
   const heading = page ? t("repo.wiki.edit_page") : t("repo.wiki.new_page");
+  const conflictMessage = save.error instanceof FormError ? save.error.message : t("repo.wiki.conflict_heading");
 
   return (
     <WikiLayout owner={owner} name={name} title={heading}>
@@ -326,9 +440,23 @@ export function RepoWikiEditor({
         <h1 className="text-2xl font-semibold">{heading}</h1>
         {page ? <NewPageButton owner={owner} name={name} /> : null}
       </div>
-      <form onSubmit={onSubmit} noValidate className="glass glass-ui:border glass-ui:p-4 sm:glass-ui:p-6">
-        <fieldset disabled={save.isPending} className="flex flex-col gap-5">
+      <form
+        onSubmit={onSubmit}
+        noValidate
+        className="glass flex flex-col gap-5 glass-ui:border glass-ui:p-4 sm:glass-ui:p-6"
+      >
+        {conflict ? (
+          <WikiConflictPanel
+            owner={owner}
+            name={name}
+            conflict={conflict}
+            message={conflictMessage}
+            onLoadLatest={loadLatest}
+          />
+        ) : (
           <FormAlert message={formError} />
+        )}
+        <fieldset disabled={save.isPending} className="flex flex-col gap-5">
           <FormField
             id="wiki-title"
             label={t("repo.wiki.page_title")}
@@ -368,7 +496,7 @@ export function RepoWikiEditor({
             <Button type="submit">{t("repo.wiki.save_page")}</Button>
             <Button asChild variant="outline">
               {page ? (
-                <Link to="/$owner/$repo/wiki/$page" params={{ owner, repo: name, page: page.name }}>
+                <Link to="/$owner/$repo/wiki/$page" params={{ owner, repo: name, page: baseName }}>
                   {t("cancel")}
                 </Link>
               ) : (

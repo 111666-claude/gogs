@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -124,9 +125,160 @@ func (r *Repository) wikiParent(ctx context.Context) (string, *git.Commit, error
 	return branch, nil, nil
 }
 
+// wikiPageRevision returns the full ID of the latest commit that changed the
+// page file at filename in the history of at. It returns an empty string when
+// no commit touches the file.
+func wikiPageRevision(ctx context.Context, wikiRepo *git.Repository, at *git.Commit, filename string) (string, error) {
+	commits, err := wikiRepo.Log(ctx, at.ID.String(), git.LogOptions{MaxCount: 1, Path: filename})
+	if err != nil {
+		return "", errors.Wrapf(err, "get last commit of wiki page %q", filename)
+	}
+	if len(commits) == 0 {
+		return "", nil
+	}
+	return commits[0].ID.String(), nil
+}
+
+// wikiPageContent returns the body of the page file at filename in the commit.
+func wikiPageContent(ctx context.Context, commit *git.Commit, filename string) (string, error) {
+	blob, err := commit.Blob(ctx, filename)
+	if err != nil {
+		return "", errors.Wrapf(err, "get wiki page blob %q", filename)
+	}
+	p, err := blob.Bytes(ctx)
+	if err != nil {
+		return "", errors.Wrapf(err, "read wiki page blob %q", filename)
+	}
+	return string(p), nil
+}
+
+// wikiNextRenamePath returns the page that replaced path in the newest commit
+// touching it, when path is absent at the current commit. A wiki save that
+// renames a page removes the old file and adds the new one in the same commit;
+// Git may not pair them as a rename when the body changed heavily, so the
+// single added .md file is used as the successor. It returns an empty path
+// when the file was deleted without a successor.
+func wikiNextRenamePath(ctx context.Context, wikiRepo *git.Repository, at *git.Commit, path, targetFilename string) (string, error) {
+	removals, err := wikiRepo.Log(ctx, at.ID.String(), git.LogOptions{MaxCount: 1, Path: path})
+	if err != nil {
+		return "", errors.Wrapf(err, "find removal commit of wiki page %q", path)
+	}
+	if len(removals) == 0 {
+		return "", nil
+	}
+	statuses, err := wikiRepo.CommitNameStatus(ctx, removals[0].ID.String())
+	if err != nil {
+		return "", errors.Wrapf(err, "list changes of commit %s", removals[0].ID)
+	}
+	var renamedTo string
+	var addedPages []string
+	for _, st := range statuses {
+		if (st.Status == "R" || st.Status == "C") && st.OldPath == path {
+			renamedTo = st.Path
+		}
+		if (st.Status == "A" || st.Status == "R" || st.Status == "C") &&
+			strings.HasSuffix(st.Path, ".md") && st.Path != path {
+			addedPages = append(addedPages, st.Path)
+		}
+	}
+	if renamedTo == "" {
+		switch {
+		case len(addedPages) == 1:
+			renamedTo = addedPages[0]
+		case len(addedPages) > 1 && slices.Contains(addedPages, targetFilename):
+			// A stale client that also renamed the page names the destination.
+			renamedTo = targetFilename
+		}
+	}
+	return renamedTo, nil
+}
+
+// wikiRevisionConflict checks whether expectedRevision is still the revision
+// of the page the write is based on. It returns nil when the revision matches
+// and the write may proceed. A non-nil conflict carries the current page
+// state, including the page that replaced a renamed one (following a chain of
+// renames), so the client can merge instead of overwriting. The caller holds
+// the per-repository wiki lock, and the check runs before any commit is built.
+func (r *Repository) wikiRevisionConflict(ctx context.Context, wikiRepo *git.Repository, parent *git.Commit, oldTitle, expectedRevision, targetFilename string) (*ErrWikiRevisionConflict, error) {
+	if parent == nil {
+		return nil, errors.New("wiki has no pages")
+	}
+	oldName := CleanWikiPageName(oldTitle)
+	oldFilename := oldName + ".md"
+
+	entry, err := treeEntry(ctx, parent, oldFilename)
+	if err != nil {
+		return nil, err
+	}
+	if entry != nil && !entry.IsTree() {
+		currentRevision, err := wikiPageRevision(ctx, wikiRepo, parent, oldFilename)
+		if err != nil {
+			return nil, err
+		}
+		if currentRevision == expectedRevision {
+			return nil, nil
+		}
+		content, err := wikiPageContent(ctx, parent, oldFilename)
+		if err != nil {
+			return nil, err
+		}
+		return &ErrWikiRevisionConflict{
+			Revision: currentRevision,
+			Name:     oldName,
+			Content:  content,
+		}, nil
+	}
+
+	// The old file is gone at the current head, so the page was deleted or
+	// renamed, possibly through several renames. Follow the chain to the page
+	// that exists now so the conflict carries mergeable content.
+	deletedConflict := &ErrWikiRevisionConflict{Revision: parent.ID.String(), Name: oldName, Deleted: true}
+	currentPath := oldFilename
+	visited := map[string]bool{currentPath: true}
+	for {
+		nextPath, err := wikiNextRenamePath(ctx, wikiRepo, parent, currentPath, targetFilename)
+		if err != nil {
+			return nil, err
+		}
+		if nextPath == "" {
+			return deletedConflict, nil
+		}
+		successor, err := treeEntry(ctx, parent, nextPath)
+		if err != nil {
+			return nil, err
+		}
+		if successor != nil && !successor.IsTree() {
+			currentRevision, err := wikiPageRevision(ctx, wikiRepo, parent, nextPath)
+			if err != nil {
+				return nil, err
+			}
+			content, err := wikiPageContent(ctx, parent, nextPath)
+			if err != nil {
+				return nil, err
+			}
+			return &ErrWikiRevisionConflict{
+				Revision: currentRevision,
+				Name:     strings.TrimSuffix(nextPath, ".md"),
+				Content:  content,
+			}, nil
+		}
+		// The successor was itself renamed or deleted later; follow the next
+		// hop. The visited set bounds the chain against cycles.
+		if visited[nextPath] {
+			return deletedConflict, nil
+		}
+		visited[nextPath] = true
+		currentPath = nextPath
+	}
+}
+
 // updateWikiPage adds new page to repository wiki, or changes the page named
 // oldTitle when isNew is false. Titles are page names, not URLs.
-func (r *Repository) updateWikiPage(ctx context.Context, doer *User, oldTitle, title, content, message string, isNew bool) error {
+// expectedRevision is the page revision the edit was read at; when it is
+// non-empty and no longer current, the write is refused with
+// ErrWikiRevisionConflict and no commit is created. An empty revision keeps the
+// legacy last-write-wins behavior for clients that do not send revisions.
+func (r *Repository) updateWikiPage(ctx context.Context, doer *User, oldTitle, title, content, message, expectedRevision string, isNew bool) error {
 	wikiWorkingPool.CheckIn(strconv.FormatInt(r.ID, 10))
 	defer wikiWorkingPool.CheckOut(strconv.FormatInt(r.ID, 10))
 
@@ -145,6 +297,21 @@ func (r *Repository) updateWikiPage(ctx context.Context, doer *User, oldTitle, t
 		message = "Update page '" + title + "'"
 	}
 	sig := &git.Signature{Name: doer.DisplayName(), Email: doer.Email}
+
+	if !isNew && expectedRevision != "" {
+		wikiRepo, err := git.Open(r.WikiPath())
+		if err != nil {
+			return errors.Wrap(err, "open wiki repository")
+		}
+		conflict, err := r.wikiRevisionConflict(ctx, wikiRepo, parent, oldTitle, expectedRevision, filename)
+		if err != nil {
+			return err
+		}
+		if conflict != nil {
+			return *conflict
+		}
+	}
+
 	_, err = commitAndPush(ctx, r.WikiPath(), parent, branch, message, sig, sig, git.PushOptions{}, func(tmpRepo *git.Repository) error {
 		if parent != nil {
 			if isNew {
@@ -182,14 +349,20 @@ func (r *Repository) updateWikiPage(ctx context.Context, doer *User, oldTitle, t
 }
 
 func (r *Repository) AddWikiPage(ctx context.Context, doer *User, title, content, message string) error {
-	return r.updateWikiPage(ctx, doer, "", title, content, message, true)
+	return r.updateWikiPage(ctx, doer, "", title, content, message, "", true)
 }
 
-func (r *Repository) EditWikiPage(ctx context.Context, doer *User, oldTitle, title, content, message string) error {
-	return r.updateWikiPage(ctx, doer, oldTitle, title, content, message, false)
+// EditWikiPage changes the page named oldTitle and possibly renames it to
+// title. expectedRevision is the revision the client read the page at; an
+// empty value opts into the legacy last-write-wins behavior.
+func (r *Repository) EditWikiPage(ctx context.Context, doer *User, oldTitle, title, content, message, expectedRevision string) error {
+	return r.updateWikiPage(ctx, doer, oldTitle, title, content, message, expectedRevision, false)
 }
 
-func (r *Repository) DeleteWikiPage(ctx context.Context, doer *User, title string) (err error) {
+// DeleteWikiPage removes the page named title. expectedRevision is the
+// revision the client read the page at; an empty value skips the revision
+// precondition and keeps the legacy behavior.
+func (r *Repository) DeleteWikiPage(ctx context.Context, doer *User, title, expectedRevision string) (err error) {
 	wikiWorkingPool.CheckIn(strconv.FormatInt(r.ID, 10))
 	defer wikiWorkingPool.CheckOut(strconv.FormatInt(r.ID, 10))
 
@@ -202,6 +375,21 @@ func (r *Repository) DeleteWikiPage(ctx context.Context, doer *User, title strin
 
 	title = CleanWikiPageName(title)
 	filename := title + ".md"
+
+	if expectedRevision != "" {
+		wikiRepo, err := git.Open(r.WikiPath())
+		if err != nil {
+			return errors.Wrap(err, "open wiki repository")
+		}
+		conflict, err := r.wikiRevisionConflict(ctx, wikiRepo, parent, title, expectedRevision, filename)
+		if err != nil {
+			return err
+		}
+		if conflict != nil {
+			return *conflict
+		}
+	}
+
 	sig := &git.Signature{Name: doer.DisplayName(), Email: doer.Email}
 	_, err = commitAndPush(ctx, r.WikiPath(), parent, branch, "Delete page '"+title+"'", sig, sig, git.PushOptions{}, func(tmpRepo *git.Repository) error {
 		entry, err := treeEntry(ctx, parent, filename)

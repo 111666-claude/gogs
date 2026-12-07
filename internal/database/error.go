@@ -19,6 +19,41 @@ func (err ErrWikiAlreadyExist) Error() string {
 	return fmt.Sprintf("wiki page already exists [title: %s]", err.Title)
 }
 
+// ErrWikiRevisionConflict is returned when a wiki write is based on a page
+// revision that is no longer current. The value carries the current state of
+// the page the write targeted, or of the page that replaced it after a rename,
+// so the caller can return it for the client to merge. No Git commit is
+// created when this error is returned.
+type ErrWikiRevisionConflict struct {
+	// Revision is the current revision of the page: the full ID of the latest
+	// commit that changed its file, or the branch head when the page was
+	// deleted.
+	Revision string
+	// Name is the current page name without the .md extension, which can differ
+	// from the name the request used after a rename.
+	Name string
+	// Content is the current page body. It is empty when Deleted is true.
+	Content string
+	// Deleted reports that the page no longer exists and no renamed successor
+	// was found.
+	Deleted bool
+}
+
+func IsErrWikiRevisionConflict(err error) (ErrWikiRevisionConflict, bool) {
+	var conflict ErrWikiRevisionConflict
+	if errors.As(err, &conflict) {
+		return conflict, true
+	}
+	return ErrWikiRevisionConflict{}, false
+}
+
+func (err ErrWikiRevisionConflict) Error() string {
+	if err.Deleted {
+		return fmt.Sprintf("wiki page %q was deleted; branch is at revision %s", err.Name, err.Revision)
+	}
+	return fmt.Sprintf("wiki page %q has a newer revision %s", err.Name, err.Revision)
+}
+
 type ErrKeyUnableVerify struct {
 	Result string
 }

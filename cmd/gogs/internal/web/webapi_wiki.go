@@ -111,9 +111,12 @@ type wikiPageAuthor struct {
 }
 
 type wikiPage struct {
-	Name   string         `json:"name"`
-	HTML   string         `json:"html"`
-	Author wikiPageAuthor `json:"author"`
+	Name string `json:"name"`
+	HTML string `json:"html"`
+	// Revision is the full ID of the latest commit that changed the page file.
+	// It is the precondition a later save echoes back.
+	Revision string         `json:"revision"`
+	Author   wikiPageAuthor `json:"author"`
 }
 
 type repoWikiResponse struct {
@@ -166,9 +169,10 @@ func getRepoWiki(c flamego.Context, logger *logx.Logger, repoCtx *repoContext) (
 	links := repox.NewCloneLink(repoCtx.Owner.Name, repo.Name, true)
 	resp.HasWiki = true
 	resp.Page = &wikiPage{
-		Name:   name,
-		HTML:   markAppLinks(markup.MarkdownFile(content, repo.Link()+"/wiki", repoCtx.metas()), repo),
-		Author: wikiPageAuthor{Name: commits[0].Author.Name, When: commits[0].Author.When},
+		Name:     name,
+		HTML:     markAppLinks(markup.MarkdownFile(content, repo.Link()+"/wiki", repoCtx.metas()), repo),
+		Revision: commits[0].ID.String(),
+		Author:   wikiPageAuthor{Name: commits[0].Author.Name, When: commits[0].Author.When},
 	}
 	resp.Pages = pages
 	resp.CloneLinks = &wikiCloneLinks{}
@@ -220,8 +224,9 @@ func getRepoWikiPages(c flamego.Context, logger *logx.Logger, repoCtx *repoConte
 }
 
 type repoWikiPageSource struct {
-	Name    string `json:"name"`
-	Content string `json:"content"`
+	Name     string `json:"name"`
+	Content  string `json:"content"`
+	Revision string `json:"revision"`
 }
 
 func getRepoWikiPageSource(c flamego.Context, logger *logx.Logger, repoCtx *repoContext) (statusCode int, resp *repoWikiPageSource, err error) {
@@ -229,7 +234,7 @@ func getRepoWikiPageSource(c flamego.Context, logger *logx.Logger, repoCtx *repo
 	if !repo.HasWikiPages(c.Request().Context()) {
 		return http.StatusNotFound, nil, errors.New("page does not exist")
 	}
-	_, _, commit, err := openWiki(c, repo)
+	wikiRepo, branch, commit, err := openWiki(c, repo)
 	if err != nil {
 		logger.Error("Failed to open wiki", "repoID", repo.ID, "error", err)
 		return http.StatusInternalServerError, nil, err
@@ -242,7 +247,12 @@ func getRepoWikiPageSource(c flamego.Context, logger *logx.Logger, repoCtx *repo
 	} else if !found {
 		return http.StatusNotFound, nil, errors.New("page does not exist")
 	}
-	return http.StatusOK, &repoWikiPageSource{Name: name, Content: string(content)}, nil
+	commits, err := wikiRepo.Log(c.Request().Context(), git.RefsHeads+branch, git.LogOptions{MaxCount: 1, Path: name + ".md"})
+	if err != nil || len(commits) == 0 {
+		logger.Error("Failed to get last commit of wiki page", "repoID", repo.ID, "pageName", name, "error", err)
+		return http.StatusInternalServerError, nil, errors.Wrap(err, "get last commit")
+	}
+	return http.StatusOK, &repoWikiPageSource{Name: name, Content: string(content), Revision: commits[0].ID.String()}, nil
 }
 
 type repoWikiPageRequest struct {
@@ -251,6 +261,42 @@ type repoWikiPageRequest struct {
 	Title    string `json:"title"`
 	Content  string `json:"content"`
 	Message  string `json:"message"`
+	// Revision is the page revision the client read, i.e., the commit that
+	// last changed the page. A write with a revision that is no longer
+	// current is refused with 409 and the latest page state. It is left out
+	// by old clients, which keep the last-write-wins behavior.
+	Revision string `json:"revision"`
+}
+
+// repoWikiConflict is the 409 answer to a write whose revision precondition
+// failed. The current page state lets the client merge its changes and retry
+// with the new revision.
+type repoWikiConflict struct {
+	Error string `json:"error"`
+	// Revision is the current revision of the page now.
+	Revision string `json:"revision"`
+	// Name is the current page name, which may have changed by a rename.
+	Name string `json:"name"`
+	// Content is the current page body to merge against.
+	Content string `json:"content,omitempty"`
+	// Deleted is true when the page was deleted and no successor was found.
+	Deleted bool `json:"deleted,omitempty"`
+}
+
+// wikiConflictResponse maps a revision conflict to the 409 response the
+// client uses to merge.
+func wikiConflictResponse(l i18n.Locale, conflict database.ErrWikiRevisionConflict) (int, any, error) {
+	messageKey := "repo::wiki.page_changed_while_editing"
+	if conflict.Deleted {
+		messageKey = "repo::wiki.page_deleted_while_editing"
+	}
+	return http.StatusConflict, &repoWikiConflict{
+		Error:    l.Tr(messageKey, "name", conflict.Name),
+		Revision: conflict.Revision,
+		Name:     conflict.Name,
+		Content:  conflict.Content,
+		Deleted:  conflict.Deleted,
+	}, nil
 }
 
 // wikiPageRequestError returns the response for a request that has no title or
@@ -297,20 +343,29 @@ func patchRepoWikiPage(c flamego.Context, logger *logx.Logger, l i18n.Locale, vi
 	if !repo.HasWikiPages(c.Request().Context()) {
 		return http.StatusNotFound, nil, errors.New("page does not exist")
 	}
-	_, _, commit, err := openWiki(c, repo)
-	if err != nil {
-		logger.Error("Failed to open wiki", "repoID", repo.ID, "error", err)
-		return http.StatusInternalServerError, nil, err
-	}
-	_, found, err := readWikiPage(c, commit, database.CleanWikiPageName(req.OldTitle))
-	if err != nil {
-		logger.Error("Failed to read wiki page", "repoID", repo.ID, "oldPageTitle", req.OldTitle, "error", err)
-		return http.StatusInternalServerError, nil, err
-	} else if !found {
-		return http.StatusNotFound, nil, errors.New("page does not exist")
+	// Clients that do not send a revision keep the legacy behavior, including
+	// the 404 when the page they edit is gone. With a revision, the atomic
+	// compare inside the write is authoritative: a rename or delete since the
+	// read is reported as a 409 with the current page state instead of a 404.
+	if req.Revision == "" {
+		_, _, commit, err := openWiki(c, repo)
+		if err != nil {
+			logger.Error("Failed to open wiki", "repoID", repo.ID, "error", err)
+			return http.StatusInternalServerError, nil, err
+		}
+		_, found, err := readWikiPage(c, commit, database.CleanWikiPageName(req.OldTitle))
+		if err != nil {
+			logger.Error("Failed to read wiki page", "repoID", repo.ID, "oldPageTitle", req.OldTitle, "error", err)
+			return http.StatusInternalServerError, nil, err
+		} else if !found {
+			return http.StatusNotFound, nil, errors.New("page does not exist")
+		}
 	}
 
-	if err = repo.EditWikiPage(c.Request().Context(), viewer, req.OldTitle, req.Title, req.Content, req.Message); err != nil {
+	if err = repo.EditWikiPage(c.Request().Context(), viewer, req.OldTitle, req.Title, req.Content, req.Message, req.Revision); err != nil {
+		if conflict, ok := database.IsErrWikiRevisionConflict(err); ok {
+			return wikiConflictResponse(l, conflict)
+		}
 		if database.IsErrWikiAlreadyExist(err) {
 			msg := l.Tr("repo::wiki.page_already_exists")
 			return http.StatusUnprocessableEntity, &bindingErrorResponse{Fields: fieldErrors{"title": &msg}}, nil
@@ -321,25 +376,34 @@ func patchRepoWikiPage(c flamego.Context, logger *logx.Logger, l i18n.Locale, vi
 	return http.StatusOK, &repoWikiPageResult{Name: database.CleanWikiPageName(req.Title)}, nil
 }
 
-func deleteRepoWikiPage(c flamego.Context, logger *logx.Logger, viewer *database.User, repoCtx *repoContext) (statusCode int, resp any, err error) {
+func deleteRepoWikiPage(c flamego.Context, logger *logx.Logger, l i18n.Locale, viewer *database.User, repoCtx *repoContext) (statusCode int, resp any, err error) {
 	repo := repoCtx.Repo
 	if !repo.HasWikiPages(c.Request().Context()) {
 		return http.StatusNotFound, nil, errors.New("page does not exist")
 	}
-	_, _, commit, err := openWiki(c, repo)
-	if err != nil {
-		logger.Error("Failed to open wiki", "repoID", repo.ID, "error", err)
-		return http.StatusInternalServerError, nil, err
-	}
 	name := wikiPageName(c)
-	_, found, err := readWikiPage(c, commit, name)
-	if err != nil {
-		logger.Error("Failed to read wiki page", "repoID", repo.ID, "pageName", name, "error", err)
-		return http.StatusInternalServerError, nil, err
-	} else if !found {
-		return http.StatusNotFound, nil, errors.New("page does not exist")
+	// The revision is optional. With one, the atomic compare in the delete
+	// reports a concurrent edit, rename, or deletion as a 409. Without one,
+	// the legacy behavior keeps the 404 for a page that is already gone.
+	revision := c.Query("revision")
+	if revision == "" {
+		_, _, commit, err := openWiki(c, repo)
+		if err != nil {
+			logger.Error("Failed to open wiki", "repoID", repo.ID, "error", err)
+			return http.StatusInternalServerError, nil, err
+		}
+		_, found, err := readWikiPage(c, commit, name)
+		if err != nil {
+			logger.Error("Failed to read wiki page", "repoID", repo.ID, "pageName", name, "error", err)
+			return http.StatusInternalServerError, nil, err
+		} else if !found {
+			return http.StatusNotFound, nil, errors.New("page does not exist")
+		}
 	}
-	if err = repo.DeleteWikiPage(c.Request().Context(), viewer, name); err != nil {
+	if err = repo.DeleteWikiPage(c.Request().Context(), viewer, name, revision); err != nil {
+		if conflict, ok := database.IsErrWikiRevisionConflict(err); ok {
+			return wikiConflictResponse(l, conflict)
+		}
 		logger.Error("Failed to delete wiki page", "repoID", repo.ID, "pageName", name, "error", err)
 		return http.StatusInternalServerError, nil, errors.Wrap(err, "delete page")
 	}

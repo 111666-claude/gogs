@@ -1077,6 +1077,8 @@ export function deleteRepoRelease(owner: string, name: string, tag: string) {
 export interface RepoWikiPage {
   name: string;
   html: string;
+  // revision is the commit that last changed the page, echoed on the next save.
+  revision: string;
   author: { name: string; when: string };
 }
 
@@ -1107,8 +1109,23 @@ export function fetchRepoWikiPages(owner: string, name: string) {
   return fetchJSON<RepoWikiPagesData>(repoURL(owner, name, "/wiki/pages"));
 }
 
+export interface RepoWikiPageSource {
+  name: string;
+  content: string;
+  revision: string;
+}
+
 export function fetchRepoWikiPageSource(owner: string, name: string, page: string) {
-  return fetchJSON<{ name: string; content: string }>(repoURL(owner, name, `/wiki/source${wikiPageQuery(page)}`));
+  return fetchJSON<RepoWikiPageSource>(repoURL(owner, name, `/wiki/source${wikiPageQuery(page)}`));
+}
+
+// RepoWikiConflict is the 409 answer to a save based on a stale revision. The
+// latest page state lets the caller merge and retry with the new revision.
+export interface RepoWikiConflict {
+  revision: string;
+  name: string;
+  content?: string;
+  deleted?: boolean;
 }
 
 export interface RepoWikiPageForm {
@@ -1117,6 +1134,9 @@ export interface RepoWikiPageForm {
   title: string;
   content: string;
   message: string;
+  // revision is the page revision the form was loaded from. It is left out by
+  // old clients, which keep the server's last-write-wins compatibility policy.
+  revision?: string;
 }
 
 // saveRepoWikiPage creates or changes a page, and returns the name it was
@@ -1130,8 +1150,10 @@ export async function saveRepoWikiPage(owner: string, name: string, form: RepoWi
   return saved;
 }
 
-export function deleteRepoWikiPage(owner: string, name: string, page: string) {
-  return send("DELETE", repoURL(owner, name, `/wiki${wikiPageQuery(page)}`));
+export function deleteRepoWikiPage(owner: string, name: string, page: string, revision?: string) {
+  const query = new URLSearchParams({ page });
+  if (revision) query.set("revision", revision);
+  return send("DELETE", repoURL(owner, name, `/wiki?${query.toString()}`));
 }
 
 export interface RepoEditorTarget {
