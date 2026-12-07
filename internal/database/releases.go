@@ -58,8 +58,9 @@ func (r *Release) AfterFind(_ *gorm.DB) error {
 // APIFormat returns the API format of the release. It assumes some fields have
 // been assigned with values:
 // Required - Publisher
+// Optional - Attachments
 func (r *Release) APIFormat() *v1types.RepositoryRelease {
-	return &v1types.RepositoryRelease{
+	apiRelease := &v1types.RepositoryRelease{
 		ID:              r.ID,
 		TagName:         r.TagName,
 		TargetCommitish: r.Target,
@@ -70,6 +71,13 @@ func (r *Release) APIFormat() *v1types.RepositoryRelease {
 		Author:          r.Publisher.APIFormat(),
 		Created:         r.Created,
 	}
+	if r.Attachments != nil {
+		apiRelease.Attachments = make([]*v1types.RepositoryAttachment, 0, len(r.Attachments))
+		for _, a := range r.Attachments {
+			apiRelease.Attachments = append(apiRelease.Attachments, a.APIFormat())
+		}
+	}
+	return apiRelease
 }
 
 func createTag(ctx context.Context, gitRepo *git.Repository, r *Release) error {
@@ -359,8 +367,10 @@ func (s *ReleasesStore) Update(ctx context.Context, logger *logx.Logger, doer *U
 			return ErrReleaseNotExist{args: map[string]any{"releaseID": r.ID}}
 		}
 
-		// Detach all attachments and attach back those that stay.
-		err = tx.Model(new(Attachment)).Where("release_id = ?", r.ID).Update("release_id", 0).Error
+		// Detach all current attachments and attach back those that stay.
+		// Attachments that a newer version replaced stay linked to the release,
+		// so the record of what it once offered is not lost.
+		err = tx.Model(new(Attachment)).Where("release_id = ? AND replaced_by_id = 0", r.ID).Update("release_id", 0).Error
 		if err != nil {
 			return errors.Wrap(err, "detach attachments")
 		}

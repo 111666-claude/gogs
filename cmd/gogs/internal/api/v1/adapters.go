@@ -244,7 +244,7 @@ func toIssueMilestone(m *database.Milestone) *v1types.IssueMilestone {
 // toRelease converts a database release to an API release.
 // It assumes the Publisher field has been assigned.
 func toRelease(r *database.Release) *v1types.RepositoryRelease {
-	return &v1types.RepositoryRelease{
+	apiRelease := &v1types.RepositoryRelease{
 		ID:              r.ID,
 		TagName:         r.TagName,
 		TargetCommitish: r.Target,
@@ -255,6 +255,13 @@ func toRelease(r *database.Release) *v1types.RepositoryRelease {
 		Author:          toUser(r.Publisher),
 		Created:         r.Created,
 	}
+	if r.Attachments != nil {
+		apiRelease.Attachments = make([]*v1types.RepositoryAttachment, 0, len(r.Attachments))
+		for _, a := range r.Attachments {
+			apiRelease.Attachments = append(apiRelease.Attachments, a.APIFormat())
+		}
+	}
+	return apiRelease
 }
 
 func toRepositoryCollaborator(c *database.Collaborator) *v1types.RepositoryCollaborator {

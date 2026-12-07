@@ -1,12 +1,17 @@
 package database
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"unknwon.dev/x/logx"
@@ -35,6 +40,7 @@ func TestReleases(t *testing.T) {
 		{"List", releasesList},
 		{"LoadAttributes", releasesLoadAttributes},
 		{"Update", releasesUpdate},
+		{"PublishFreezesAttachments", releasesPublishFreezesAttachments},
 		{"DeleteByID", releasesDeleteByID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,6 +331,114 @@ func releasesUpdate(t *testing.T, ctx context.Context, s *ReleasesStore) {
 	gotLate, err := attachments.GetByUUID(ctx, late.UUID)
 	require.NoError(t, err)
 	assert.Zero(t, gotLate.ReleaseID)
+}
+
+func releasesPublishFreezesAttachments(t *testing.T, ctx context.Context, s *ReleasesStore) {
+	// Webhook payloads of releases have links, which read the server and SSH
+	// settings that other suites mock.
+	conf.SetMockServer(t, conf.ServerOpts{})
+	conf.SetMockSSH(t, conf.SSHOpts{})
+	conf.SetMockRepository(t, conf.RepositoryOpts{Root: t.TempDir()})
+	setMockAttachmentPath(t)
+	logger := logx.NewNoopLogger()
+	attachments := newAttachmentsStore(s.db)
+
+	repo, gitRepo := newTestReleaseRepo(t, ctx, s, "rel-freeze")
+
+	// Two fixed versions of the same binary.
+	binV1 := []byte("\x50\x4b\x03\x04binary-v1\x00\x01\x02\x03")
+	binV2 := []byte("\x50\x4b\x03\x04binary-v2\xff\xfe\xfd\x00\x00")
+	sha256Hex := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+
+	// The digest of each version is computed when it is received.
+	v1, err := attachments.Create(ctx, repo.OwnerID, "app.bin", bytes.NewReader(binV1))
+	require.NoError(t, err)
+	require.Equal(t, sha256Hex(binV1), v1.Sha256)
+
+	draft := &Release{RepoID: repo.ID, PublisherID: repo.OwnerID, TagName: "v1.0", Target: "main", IsDraft: true}
+	err = s.Create(ctx, logger, gitRepo, draft, []string{v1.UUID})
+	require.NoError(t, err)
+
+	// Downloads racing the publish always read the bytes of the attachment
+	// identity they asked for, which match its digest.
+	downloadErrs := make(chan error, 4)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				got, err := attachments.GetByUUID(ctx, v1.UUID)
+				if err != nil {
+					downloadErrs <- err
+					return
+				}
+				content, err := os.ReadFile(got.LocalPath())
+				if err != nil {
+					downloadErrs <- err
+					return
+				}
+				if !bytes.Equal(content, binV1) || sha256Hex(content) != got.Sha256 {
+					downloadErrs <- errors.Newf("attachment %d serves bytes that do not match its digest", got.ID)
+					return
+				}
+			}
+		}()
+	}
+	draft.IsDraft = false
+	err = s.Update(ctx, logger, repo.Owner, gitRepo, draft, true, []string{v1.UUID})
+	require.NoError(t, err)
+	close(stop)
+	wg.Wait()
+	close(downloadErrs)
+	for err := range downloadErrs {
+		require.NoError(t, err)
+	}
+
+	// Replacing an attachment of the published release establishes a new
+	// attachment identity with its own digest.
+	v2, err := attachments.Create(ctx, repo.OwnerID, "app.bin", bytes.NewReader(binV2))
+	require.NoError(t, err)
+	require.NotEqual(t, v1.ID, v2.ID)
+	require.Equal(t, sha256Hex(binV2), v2.Sha256)
+
+	err = s.Update(ctx, logger, repo.Owner, gitRepo, draft, false, []string{v2.UUID})
+	require.NoError(t, err)
+	err = attachments.Supersede(ctx, draft.ID, map[int64]int64{v1.ID: v2.ID})
+	require.NoError(t, err)
+
+	// The release offers only the new version.
+	current, err := attachments.ListByReleaseID(ctx, draft.ID)
+	require.NoError(t, err)
+	require.Equal(t, []string{v2.UUID}, attachmentUUIDs(current))
+
+	// The old version stays traceable: its record points at its successor and
+	// its file still serves the bytes its digest was computed from.
+	old, err := attachments.GetByUUID(ctx, v1.UUID)
+	require.NoError(t, err)
+	assert.Equal(t, draft.ID, old.ReleaseID)
+	assert.Equal(t, v2.ID, old.ReplacedByID)
+	assert.Equal(t, sha256Hex(binV1), old.Sha256)
+	content, err := os.ReadFile(old.LocalPath())
+	require.NoError(t, err)
+	assert.Equal(t, binV1, content)
+
+	// A later edit of the release does not detach the superseded record.
+	err = s.Update(ctx, logger, repo.Owner, gitRepo, draft, false, []string{v2.UUID})
+	require.NoError(t, err)
+	old, err = attachments.GetByUUID(ctx, v1.UUID)
+	require.NoError(t, err)
+	assert.Equal(t, draft.ID, old.ReleaseID)
+	assert.Equal(t, v2.ID, old.ReplacedByID)
 }
 
 func releasesDeleteByID(t *testing.T, ctx context.Context, s *ReleasesStore) {

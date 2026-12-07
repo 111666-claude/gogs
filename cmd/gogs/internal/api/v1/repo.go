@@ -571,6 +571,11 @@ func releases(c *apiContext) {
 			return
 		}
 		r.Publisher = publisher
+		r.Attachments, err = database.Handle.Attachments().ListByReleaseID(c.Request().Context(), r.ID)
+		if err != nil {
+			c.Error(err, "list release attachments")
+			return
+		}
 	}
 	for _, r := range releases {
 		apiReleases = append(apiReleases, toRelease(r))

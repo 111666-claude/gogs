@@ -988,6 +988,7 @@ export interface RepoReleaseAttachment {
   uuid: string;
   name: string;
   url: string;
+  sha256: string;
 }
 
 export interface RepoRelease {

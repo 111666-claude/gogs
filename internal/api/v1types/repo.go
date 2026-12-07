@@ -40,13 +40,23 @@ type RepositoryBranch struct {
 }
 
 type RepositoryRelease struct {
-	ID              int64     `json:"id"`
-	TagName         string    `json:"tag_name"`
-	TargetCommitish string    `json:"target_commitish"`
-	Name            string    `json:"name"`
-	Body            string    `json:"body"`
-	Draft           bool      `json:"draft"`
-	Prerelease      bool      `json:"prerelease"`
-	Author          *User     `json:"author"`
-	Created         time.Time `json:"created_at"`
+	ID              int64                   `json:"id"`
+	TagName         string                  `json:"tag_name"`
+	TargetCommitish string                  `json:"target_commitish"`
+	Name            string                  `json:"name"`
+	Body            string                  `json:"body"`
+	Draft           bool                    `json:"draft"`
+	Prerelease      bool                    `json:"prerelease"`
+	Author          *User                   `json:"author"`
+	Created         time.Time               `json:"created_at"`
+	Attachments     []*RepositoryAttachment `json:"attachments"`
+}
+
+type RepositoryAttachment struct {
+	ID     int64  `json:"id"`
+	UUID   string `json:"uuid"`
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	// DownloadURL is the URL the content of the attachment is downloaded from.
+	DownloadURL string `json:"download_url"`
 }

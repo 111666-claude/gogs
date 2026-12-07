@@ -59,16 +59,18 @@ Indexes:
 # Table "attachment"
 
 ```
-    Field    |    Column    | PostgreSQL  |         MySQL         |        SQLite3        
--------------+--------------+-------------+-----------------------+-----------------------
- ID          | id           | BIGSERIAL   | BIGINT AUTO_INCREMENT | INTEGER AUTOINCREMENT 
- UUID        | uuid         | VARCHAR(40) | VARCHAR(40)           | TEXT                  
- IssueID     | issue_id     | BIGINT      | BIGINT                | INTEGER               
- CommentID   | comment_id   | BIGINT      | BIGINT                | INTEGER               
- ReleaseID   | release_id   | BIGINT      | BIGINT                | INTEGER               
- UploaderID  | uploader_id  | BIGINT      | BIGINT                | INTEGER               
- Name        | name         | TEXT        | LONGTEXT              | TEXT                  
- CreatedUnix | created_unix | BIGINT      | BIGINT                | INTEGER               
+    Field     |     Column     | PostgreSQL  |         MySQL         |        SQLite3        
+--------------+----------------+-------------+-----------------------+-----------------------
+ ID           | id             | BIGSERIAL   | BIGINT AUTO_INCREMENT | INTEGER AUTOINCREMENT 
+ UUID         | uuid           | VARCHAR(40) | VARCHAR(40)           | TEXT                  
+ IssueID      | issue_id       | BIGINT      | BIGINT                | INTEGER               
+ CommentID    | comment_id     | BIGINT      | BIGINT                | INTEGER               
+ ReleaseID    | release_id     | BIGINT      | BIGINT                | INTEGER               
+ UploaderID   | uploader_id    | BIGINT      | BIGINT                | INTEGER               
+ Name         | name           | TEXT        | LONGTEXT              | TEXT                  
+ Sha256       | sha256         | VARCHAR(64) | VARCHAR(64)           | TEXT                  
+ ReplacedByID | replaced_by_id | BIGINT      | BIGINT                | INTEGER               
+ CreatedUnix  | created_unix   | BIGINT      | BIGINT                | INTEGER               
 
 Primary keys: id
 Indexes: 

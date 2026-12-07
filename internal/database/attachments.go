@@ -2,6 +2,8 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"gogs.io/gogs/internal/api/v1types"
 	"gogs.io/gogs/internal/conf"
 	"gogs.io/gogs/internal/errx"
 )
@@ -28,6 +31,14 @@ type Attachment struct {
 	// download it before it is attached to an issue, a comment or a release.
 	UploaderID int64
 	Name       string
+	// Sha256 is the hexadecimal SHA-256 digest of the file content, computed
+	// when the file is received.
+	Sha256 string `gorm:"size:64"`
+	// ReplacedByID is the ID of the attachment that supersedes this one on a
+	// published release, or 0 when this attachment is the current version. A
+	// superseded attachment keeps its file and its link to the release, so the
+	// version the release once offered stays traceable.
+	ReplacedByID int64
 
 	Created     time.Time `json:"-" gorm:"-"`
 	CreatedUnix int64
@@ -55,6 +66,17 @@ func AttachmentLocalPath(uuid string) string {
 // LocalPath returns where attachment is stored in local file system.
 func (a *Attachment) LocalPath() string {
 	return AttachmentLocalPath(a.UUID)
+}
+
+// APIFormat returns the API format of the attachment.
+func (a *Attachment) APIFormat() *v1types.RepositoryAttachment {
+	return &v1types.RepositoryAttachment{
+		ID:          a.ID,
+		UUID:        a.UUID,
+		Name:        a.Name,
+		SHA256:      a.Sha256,
+		DownloadURL: conf.Server.ExternalURL + "attachments/" + a.UUID,
+	}
 }
 
 var _ errx.NotFound = (*ErrAttachmentNotExist)(nil)
@@ -105,7 +127,8 @@ func (s *AttachmentsStore) Create(ctx context.Context, uploaderID int64, name st
 	if err != nil {
 		return nil, errors.Wrap(err, "create file")
 	}
-	_, err = io.Copy(fw, r)
+	digest := sha256.New()
+	_, err = io.Copy(fw, io.TeeReader(r, digest))
 	if closeErr := fw.Close(); err == nil {
 		err = closeErr
 	}
@@ -113,6 +136,7 @@ func (s *AttachmentsStore) Create(ctx context.Context, uploaderID int64, name st
 		_ = os.Remove(localPath)
 		return nil, errors.Wrap(err, "write file")
 	}
+	attach.Sha256 = hex.EncodeToString(digest.Sum(nil))
 
 	if err = s.db.WithContext(ctx).Create(attach).Error; err != nil {
 		// Nothing refers to the file without the row.
@@ -179,9 +203,26 @@ func (s *AttachmentsStore) ListByCommentID(ctx context.Context, commentID int64)
 	return s.listBy(ctx, "comment_id = ?", commentID)
 }
 
-// ListByReleaseID returns the attachments of the release with given ID.
+// ListByReleaseID returns the current attachments of the release with given
+// ID, without the ones a newer version replaced.
 func (s *AttachmentsStore) ListByReleaseID(ctx context.Context, releaseID int64) ([]*Attachment, error) {
-	return s.listBy(ctx, "release_id = ?", releaseID)
+	return s.listBy(ctx, "release_id = ? AND replaced_by_id = 0", releaseID)
+}
+
+// Supersede marks each attachment with an ID in replacedBy as replaced by the
+// attachment with the ID it maps to, and links it back to the release with
+// given ID, which an update of the release detached it from. The superseded
+// attachment keeps its file, so the version a published release once offered
+// stays traceable and downloadable.
+func (s *AttachmentsStore) Supersede(ctx context.Context, releaseID int64, replacedBy map[int64]int64) error {
+	for oldID, newID := range replacedBy {
+		err := s.db.WithContext(ctx).Model(new(Attachment)).Where("id = ?", oldID).
+			Updates(map[string]any{"release_id": releaseID, "replaced_by_id": newID}).Error
+		if err != nil {
+			return errors.Wrapf(err, "supersede attachment %d", oldID)
+		}
+	}
+	return nil
 }
 
 // listBy returns the attachments that match the condition on given ID. An ID

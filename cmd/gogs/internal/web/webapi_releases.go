@@ -62,9 +62,10 @@ func openRepoGit(repoCtx *repoContext) (*git.Repository, error) {
 }
 
 type repoReleaseAttachment struct {
-	UUID string `json:"uuid"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	UUID   string `json:"uuid"`
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
 }
 
 // toReleaseAttachments returns the files of the release its note does not
@@ -75,7 +76,7 @@ func toReleaseAttachments(attachments []*database.Attachment, note string) []rep
 		if linksAttachment(note, a.UUID) {
 			continue
 		}
-		list = append(list, repoReleaseAttachment{UUID: a.UUID, Name: a.Name, URL: conf.Server.Subpath + "/attachments/" + a.UUID})
+		list = append(list, repoReleaseAttachment{UUID: a.UUID, Name: a.Name, URL: conf.Server.Subpath + "/attachments/" + a.UUID, SHA256: a.Sha256})
 	}
 	return list
 }
@@ -431,6 +432,7 @@ func patchRepoRelease(c flamego.Context, logger *logx.Logger, l i18n.Locale, vie
 	}
 
 	// A published release has its tag, so it cannot go back to a draft.
+	wasPublished := !rel.IsDraft
 	isPublish := rel.IsDraft && !req.IsDraft
 	rel.Title = req.Title
 	rel.Note = req.Content
@@ -449,11 +451,56 @@ func patchRepoRelease(c flamego.Context, logger *logx.Logger, l i18n.Locale, vie
 	}
 	// The release is already saved without the files, so they have to go even
 	// when the client goes away.
-	if err = database.Handle.Attachments().Delete(context.WithoutCancel(c.Request().Context()), true, unlinked...); err != nil {
+	ctx := context.WithoutCancel(c.Request().Context())
+	removed := unlinked
+	if wasPublished {
+		// A published release does not silently lose the bytes of an attachment
+		// that a same-named upload replaces: the old attachment stays as a
+		// superseded record that points at its successor.
+		addedAttachments := make([]*database.Attachment, 0, len(added))
+		for _, uuid := range added {
+			a, err := database.Handle.Attachments().GetByUUID(ctx, uuid)
+			if err != nil {
+				logger.Error("Failed to get added attachment", "releaseID", rel.ID, "error", err)
+				return http.StatusInternalServerError, nil, errors.Wrap(err, "get added attachment")
+			}
+			addedAttachments = append(addedAttachments, a)
+		}
+		var replacedBy map[int64]int64
+		replacedBy, removed = matchReplacements(unlinked, addedAttachments)
+		if len(replacedBy) > 0 {
+			if err = database.Handle.Attachments().Supersede(ctx, rel.ID, replacedBy); err != nil {
+				logger.Error("Failed to supersede replaced attachments", "releaseID", rel.ID, "error", err)
+				return http.StatusInternalServerError, nil, errors.Wrap(err, "supersede replaced attachments")
+			}
+		}
+	}
+	if err = database.Handle.Attachments().Delete(ctx, true, removed...); err != nil {
 		logger.Error("Failed to delete unlinked files", "releaseID", rel.ID, "error", err)
 		return http.StatusInternalServerError, nil, errors.Wrap(err, "delete unlinked files")
 	}
 	return http.StatusNoContent, nil, nil
+}
+
+// matchReplacements splits the unlinked attachments into the ones an added
+// attachment of the same name replaces, mapped to the ID of their successor,
+// and the ones that are simply removed. An added attachment replaces at most
+// one unlinked one.
+func matchReplacements(unlinked []*database.Attachment, added []*database.Attachment) (replacedBy map[int64]int64, removed []*database.Attachment) {
+	removed = slices.Clone(unlinked)
+	for _, a := range added {
+		for i, old := range removed {
+			if old.Name == a.Name {
+				if replacedBy == nil {
+					replacedBy = map[int64]int64{}
+				}
+				replacedBy[old.ID] = a.ID
+				removed = slices.Delete(removed, i, i+1)
+				break
+			}
+		}
+	}
+	return replacedBy, removed
 }
 
 func deleteRepoRelease(c flamego.Context, logger *logx.Logger, repoCtx *repoContext, rel *database.Release) (statusCode int, resp any, err error) {

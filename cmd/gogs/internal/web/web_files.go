@@ -4,6 +4,8 @@ import (
 	"bytes"
 	stdctx "context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"mime"
@@ -134,6 +136,11 @@ func getAttachment(c flamego.Context, logger *logx.Logger, viewer *database.User
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	w.Header().Set("Cache-Control", "private,max-age=86400")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, attach.Name))
+	// The digest of the content, as in RFC 9530, lets downloaders verify the
+	// bytes they received against what was uploaded.
+	if digest, err := hex.DecodeString(attach.Sha256); err == nil && len(digest) == sha256.Size {
+		w.Header().Set("Digest", "sha-256="+base64.StdEncoding.EncodeToString(digest))
+	}
 	if _, err = io.Copy(w, fr); err != nil {
 		logger.Error("Failed to copy attachment to response", "attachmentID", attach.ID, "error", err)
 	}

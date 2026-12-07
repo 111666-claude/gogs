@@ -36,6 +36,7 @@ func TestAttachments(t *testing.T) {
 		{"Bind", attachmentsBind},
 		{"bindToRelease", attachmentsBindToRelease},
 		{"List", attachmentsList},
+		{"Supersede", attachmentsSupersede},
 		{"Delete", attachmentsDelete},
 		{"DeleteByCommentID", attachmentsDeleteByCommentID},
 	} {
@@ -99,13 +100,17 @@ func attachmentsCreate(t *testing.T, ctx context.Context, s *AttachmentsStore) {
 	content, err := os.ReadFile(a.LocalPath())
 	require.NoError(t, err)
 	assert.Equal(t, "hello world", string(content))
+	// The digest of the content is computed when the file is received.
+	assert.Equal(t, "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9", a.Sha256)
 
 	got, err := s.GetByUUID(ctx, a.UUID)
 	require.NoError(t, err)
 	assert.Equal(t, a.ID, got.ID)
 	assert.Equal(t, int64(7), got.UploaderID)
 	assert.Equal(t, "notes.txt", got.Name)
+	assert.Equal(t, a.Sha256, got.Sha256)
 	assert.Zero(t, got.IssueID+got.CommentID+got.ReleaseID)
+	assert.Zero(t, got.ReplacedByID)
 	assert.NotZero(t, got.CreatedUnix)
 	assert.Equal(t, got.CreatedUnix, got.Created.Unix())
 
@@ -232,6 +237,33 @@ func attachmentsList(t *testing.T, ctx context.Context, s *AttachmentsStore) {
 		require.NoError(t, err, name)
 		assert.Empty(t, got, name)
 	}
+}
+
+func attachmentsSupersede(t *testing.T, ctx context.Context, s *AttachmentsStore) {
+	setMockAttachmentPath(t)
+	old := newTestAttachment(t, ctx, s, "app.bin", 0, 0, 0)
+	successor := newTestAttachment(t, ctx, s, "app.bin", 0, 0, 1)
+	current := newTestAttachment(t, ctx, s, "current", 0, 0, 1)
+
+	err := s.Supersede(ctx, 1, map[int64]int64{old.ID: successor.ID})
+	require.NoError(t, err)
+
+	// The superseded attachment is linked back to the release its update
+	// detached it from, points at its successor and keeps its file.
+	got, err := s.GetByUUID(ctx, old.UUID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), got.ReleaseID)
+	assert.Equal(t, successor.ID, got.ReplacedByID)
+	assert.True(t, osx.IsFile(old.LocalPath()), "file of superseded attachment removed")
+
+	// Only the current versions are listed.
+	list, err := s.ListByReleaseID(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []string{successor.UUID, current.UUID}, attachmentUUIDs(list))
+
+	// Nothing to supersede is not an error.
+	err = s.Supersede(ctx, 1, nil)
+	require.NoError(t, err)
 }
 
 func attachmentsDelete(t *testing.T, ctx context.Context, s *AttachmentsStore) {

@@ -32,6 +32,7 @@ All notable changes to Gogs are documented in this file.
 - API endpoints to create branches and tags: `POST /repos/{owner}/{repo}/branches` and `POST /repos/{owner}/{repo}/tags`. [#8566](https://github.com/gogs/gogs/pull/8566)
 - API endpoint for an access token to delete itself: `DELETE /user/token`, e.g., for a tool to revoke its token when it is done. [#8574](https://github.com/gogs/gogs/pull/8574)
 - Commit pages link issue references and @mentions in commit messages, and commit lists and file lists also link @mentions. [#8628](https://github.com/gogs/gogs/pull/8628)
+- Release attachments carry the SHA-256 digest of their content, exposed by the API and as a `Digest` header of the download response, so downloaders can verify the bytes they received. Replacing an attachment of a published release no longer deletes the old file silently: the old version stays downloadable and its record points at the attachment that replaced it. Draft releases can still replace attachments freely.
 
 ### Changed
 

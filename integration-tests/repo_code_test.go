@@ -1137,19 +1137,26 @@ func TestRepoCodeReleaseChanges(t *testing.T) {
 	rel, err := database.Handle.Releases().GetByTagName(t.Context(), repo.ID, "v1.0.0")
 	require.NoError(t, err)
 
+	// Replacing the attachment of a published release keeps the old version as
+	// a superseded record that points at its successor, rather than deleting
+	// it silently.
 	newUUID := upload()
 	c.goAwayWhileLocked("SELECT id FROM release WHERE id = ? FOR UPDATE", rel.ID,
 		http.MethodPatch, api+"/releases/edit/v1.0.0", map[string]any{"title": "First", "attachments": []string{newUUID}, "removedAttachments": []string{oldUUID}})
 	require.Eventually(t, func() bool {
 		a, err := database.Handle.Attachments().GetByUUID(t.Context(), newUUID)
-		return gone(oldUUID) && err == nil && a.ReleaseID == rel.ID
+		if err != nil || a.ReleaseID != rel.ID {
+			return false
+		}
+		old, err := database.Handle.Attachments().GetByUUID(t.Context(), oldUUID)
+		return err == nil && old.ReleaseID == rel.ID && old.ReplacedByID == a.ID
 	}, 10*time.Second, 100*time.Millisecond, "files of the release not updated")
 
 	c.goAwayWhileLocked("SELECT id FROM release WHERE id = ? FOR UPDATE", rel.ID,
 		http.MethodDelete, api+"/releases/edit/v1.0.0", nil)
 	require.Eventually(t, func() bool {
 		_, err := database.Handle.Releases().GetByID(t.Context(), rel.ID)
-		return database.IsErrReleaseNotExist(err) && gone(newUUID)
+		return database.IsErrReleaseNotExist(err) && gone(newUUID) && gone(oldUUID)
 	}, 10*time.Second, 100*time.Millisecond, "release and its files not deleted")
 
 	status, body = c.do(http.MethodPost, api+"/releases", map[string]any{"tagName": "v2.0.0", "target": "main", "title": "Second"})
