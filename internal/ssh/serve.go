@@ -120,6 +120,11 @@ func Serve(ctx context.Context, logger *logx.Logger, opts ServeOptions) error {
 
 	// Allow anonymous (user is nil) clone for public repositories.
 	var user *database.User
+	// deployKey is the per-repository relation of the authenticated deploy key,
+	// and hookDeployKeyID is its row ID passed to the pre-receive hook when it
+	// has a branch scope.
+	var deployKey *database.DeployKey
+	var hookDeployKeyID int64
 
 	key, err := database.Handle.PublicKeys().GetByID(ctx, opts.KeyID)
 	if err != nil {
@@ -132,11 +137,25 @@ func Serve(ctx context.Context, logger *logx.Logger, opts ServeOptions) error {
 
 	if requestMode == database.AccessModeWrite || repo.IsPrivate {
 		if key.IsDeployKey() {
-			if key.Mode < requestMode {
+			deployKey, err = checkDeployKey(ctx, key, repo)
+			if err != nil {
+				return err
+			}
+			// A deploy key with a branch scope gets write access limited to the
+			// matching branches, enforced by the pre-receive hook. A key without
+			// a scope stays read-only unless its public key itself carries write
+			// mode, which the settings UI does not offer.
+			scopedWrite := requestMode == database.AccessModeWrite && !isWiki && deployKey.HasBranchScope()
+			if !scopedWrite && key.Mode < requestMode {
 				return serveError("Key permission denied", "Cannot push with deployment key: %d", key.ID)
 			}
-			if err = checkDeployKey(ctx, key, repo); err != nil {
-				return err
+			if scopedWrite {
+				// Make sure the delegate pre-receive hook that enforces the scope
+				// is installed, even if the scope was changed outside the API.
+				if err = repo.SyncDelegateHooks(); err != nil {
+					return serveError("Internal error", "Sync delegate hooks: %v", err)
+				}
+				hookDeployKeyID = deployKey.ID
 			}
 		} else {
 			user, err = database.Handle.Users().GetByKeyID(ctx, key.ID)
@@ -172,7 +191,7 @@ func Serve(ctx context.Context, logger *logx.Logger, opts ServeOptions) error {
 		// read access to all public repositories on a Gogs instance.
 		if conf.Auth.RequireSigninView {
 			if key.IsDeployKey() {
-				if err = checkDeployKey(ctx, key, repo); err != nil {
+				if _, err = checkDeployKey(ctx, key, repo); err != nil {
 					return err
 				}
 			} else {
@@ -220,21 +239,29 @@ func Serve(ctx context.Context, logger *logx.Logger, opts ServeOptions) error {
 	}
 
 	serviceOpts.Envs = database.ComposeHookEnvs(database.ComposeHookEnvsOptions{
-		AuthUser:  user,
-		OwnerName: owner.Name,
-		OwnerSalt: owner.Salt,
-		RepoID:    repo.ID,
-		RepoName:  repo.Name,
-		RepoPath:  repo.RepoPath(),
+		AuthUser:    user,
+		DeployKeyID: hookDeployKeyID,
+		OwnerName:   owner.Name,
+		OwnerSalt:   owner.Salt,
+		RepoID:      repo.ID,
+		RepoName:    repo.Name,
+		RepoPath:    repo.RepoPath(),
 	})
+	// A deploy key is not a user, so push recording and task triggering attribute
+	// the push to the repository owner, who is the principal that provisioned the
+	// key. The hook itself still sees no authenticated user.
+	recordingPusher := user
+	if recordingPusher == nil {
+		recordingPusher = repo.Owner
+	}
 	// The client going away must not stop Git midway through a push, nor the
 	// recording of what it pushed.
 	ctx = context.WithoutCancel(ctx)
 	updates, err := git.RunReceivePack(ctx, repoPath, serviceOpts)
 	// TODO: support news feeds for wiki
 	if !isWiki {
-		database.PushUpdates(ctx, logger, user, owner.Name, repo.Name, updates, func(branch string) {
-			opts.TriggerPushTasks(user, repo, branch)
+		database.PushUpdates(ctx, logger, recordingPusher, owner.Name, repo.Name, updates, func(branch string) {
+			opts.TriggerPushTasks(recordingPusher, repo, branch)
 		})
 	} else if err := database.UpdateWikiHEAD(ctx, repoPath); err != nil {
 		logger.Error("Failed to update wiki HEAD", "repoID", repo.ID, "error", err)
@@ -255,17 +282,17 @@ func parseCommand(cmd string) (verb, args string) {
 	return ss[0], strings.Replace(ss[1], "'/", "'", 1)
 }
 
-func checkDeployKey(ctx context.Context, key *database.PublicKey, repo *database.Repository) error {
+func checkDeployKey(ctx context.Context, key *database.PublicKey, repo *database.Repository) (*database.DeployKey, error) {
 	deployKey, err := database.Handle.DeployKeys().GetByRepoAndKey(ctx, repo.ID, key.ID)
 	if err != nil {
 		if database.IsErrDeployKeyNotExist(err) {
-			return serveError("Key access denied", "Deploy key access denied: [key_id: %d, repo_id: %d]", key.ID, repo.ID)
+			return nil, serveError("Key access denied", "Deploy key access denied: [key_id: %d, repo_id: %d]", key.ID, repo.ID)
 		}
-		return serveError("Internal error", "Get deploy key: %v", err)
+		return nil, serveError("Internal error", "Get deploy key: %v", err)
 	}
 
 	if err = database.Handle.DeployKeys().Touch(ctx, deployKey.ID); err != nil {
-		return serveError("Internal error", "Touch deploy key: %v", err)
+		return nil, serveError("Internal error", "Touch deploy key: %v", err)
 	}
-	return nil
+	return deployKey, nil
 }

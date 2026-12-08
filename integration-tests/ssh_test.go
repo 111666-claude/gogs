@@ -61,8 +61,9 @@ func sshDeployKey(t *testing.T, repo *Repository) *sshKey {
 	t.Helper()
 
 	key, content := sshNewKey(t)
-	_, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, UniqueName("deploy-"), content)
+	added, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, UniqueName("deploy-"), content, nil)
 	require.NoError(t, err)
+	key.id = added.KeyID
 	return key
 }
 
@@ -310,9 +311,9 @@ func TestSSHDeleteDeployKey(t *testing.T) {
 	repo := seedRepository(t, owner.ID, CreateRepositoryOptions{AutoInit: true, Private: true})
 	otherRepo := seedRepository(t, owner.ID, CreateRepositoryOptions{AutoInit: true, Private: true})
 	_, content := sshNewKey(t)
-	key, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, UniqueName("deploy-"), content)
+	key, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, UniqueName("deploy-"), content, nil)
 	require.NoError(t, err)
-	otherKey, err := database.Handle.DeployKeys().Add(t.Context(), logger, otherRepo.ID, UniqueName("deploy-"), content)
+	otherKey, err := database.Handle.DeployKeys().Add(t.Context(), logger, otherRepo.ID, UniqueName("deploy-"), content, nil)
 	require.NoError(t, err)
 
 	c := authenticatedClient(t, owner)
@@ -343,12 +344,12 @@ func TestSSHDeleteRepositoryWithDeployKeys(t *testing.T) {
 	repo := seedRepository(t, owner.ID, CreateRepositoryOptions{AutoInit: true, Private: true})
 	otherRepo := seedRepository(t, owner.ID, CreateRepositoryOptions{AutoInit: true, Private: true})
 	_, ownContent := sshNewKey(t)
-	ownKey, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, UniqueName("deploy-"), ownContent)
+	ownKey, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, UniqueName("deploy-"), ownContent, nil)
 	require.NoError(t, err)
 	_, sharedContent := sshNewKey(t)
-	sharedKey, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, UniqueName("deploy-"), sharedContent)
+	sharedKey, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, UniqueName("deploy-"), sharedContent, nil)
 	require.NoError(t, err)
-	_, err = database.Handle.DeployKeys().Add(t.Context(), logger, otherRepo.ID, UniqueName("deploy-"), sharedContent)
+	_, err = database.Handle.DeployKeys().Add(t.Context(), logger, otherRepo.ID, UniqueName("deploy-"), sharedContent, nil)
 	require.NoError(t, err)
 
 	status, body := apiV1Client(t, owner).do(http.MethodDelete, apiV1RepoPath(repo, ""), nil)

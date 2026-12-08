@@ -49,7 +49,7 @@ func deployKeysAdd(t *testing.T, ctx context.Context, s *DeployKeysStore) {
 	logger := logx.NewNoopLogger()
 
 	content := newTestSSHKey(t)
-	key, err := s.Add(ctx, logger, 1, "deploy", content)
+	key, err := s.Add(ctx, logger, 1, "deploy", content, nil)
 	require.NoError(t, err)
 	assert.Equal(t, content, key.Content)
 	assert.NotEmpty(t, key.Fingerprint)
@@ -62,20 +62,20 @@ func deployKeysAdd(t *testing.T, ctx context.Context, s *DeployKeysStore) {
 	assert.Contains(t, readAuthorizedKeys(t, authorizedKeys), fmt.Sprintf("key-%d", pkey.ID))
 
 	// Repositories that use the same content share its public key.
-	key2, err := s.Add(ctx, logger, 2, "deploy", content)
+	key2, err := s.Add(ctx, logger, 2, "deploy", content, nil)
 	require.NoError(t, err)
 	assert.Equal(t, key.KeyID, key2.KeyID)
 	assert.NotEqual(t, key.ID, key2.ID)
 	// So do they when the comments of the contents differ.
-	key3, err := s.Add(ctx, logger, 3, "deploy", content+" ci@example.com")
+	key3, err := s.Add(ctx, logger, 3, "deploy", content+" ci@example.com", nil)
 	require.NoError(t, err)
 	assert.Equal(t, key.KeyID, key3.KeyID)
 
-	_, err = s.Add(ctx, logger, 1, "again", content)
+	_, err = s.Add(ctx, logger, 1, "again", content, nil)
 	assert.True(t, IsErrDeployKeyAlreadyExist(err), "got %v", err)
 	// A key rolled back leaves no line, whose key ID a later key may get.
 	rolledBack := newTestSSHKey(t)
-	_, err = s.Add(ctx, logger, 1, "deploy", rolledBack)
+	_, err = s.Add(ctx, logger, 1, "deploy", rolledBack, nil)
 	assert.True(t, IsErrDeployKeyNameAlreadyUsed(err), "got %v", err)
 	assert.NotContains(t, readAuthorizedKeys(t, authorizedKeys), rolledBack)
 
@@ -83,7 +83,7 @@ func deployKeysAdd(t *testing.T, ctx context.Context, s *DeployKeysStore) {
 	userContent := newTestSSHKey(t)
 	_, err = newPublicKeysStore(s.db).Add(ctx, logger, 1, "laptop", userContent)
 	require.NoError(t, err)
-	_, err = s.Add(ctx, logger, 1, "user", userContent)
+	_, err = s.Add(ctx, logger, 1, "user", userContent, nil)
 	assert.True(t, IsErrKeyAlreadyExist(err), "got %v", err)
 }
 
@@ -94,7 +94,7 @@ func deployKeysGet(t *testing.T, ctx context.Context, s *DeployKeysStore) {
 	assert.True(t, IsErrDeployKeyNotExist(err), "got %v", err)
 
 	content := newTestSSHKey(t)
-	key, err := s.Add(ctx, logx.NewNoopLogger(), 1, "deploy", content)
+	key, err := s.Add(ctx, logx.NewNoopLogger(), 1, "deploy", content, nil)
 	require.NoError(t, err)
 
 	got, err := s.GetByID(ctx, key.ID)
@@ -115,11 +115,11 @@ func deployKeysList(t *testing.T, ctx context.Context, s *DeployKeysStore) {
 	logger := logx.NewNoopLogger()
 
 	content1, content2 := newTestSSHKey(t), newTestSSHKey(t)
-	_, err := s.Add(ctx, logger, 1, "first", content1)
+	_, err := s.Add(ctx, logger, 1, "first", content1, nil)
 	require.NoError(t, err)
-	_, err = s.Add(ctx, logger, 1, "second", content2)
+	_, err = s.Add(ctx, logger, 1, "second", content2, nil)
 	require.NoError(t, err)
-	_, err = s.Add(ctx, logger, 2, "other", newTestSSHKey(t))
+	_, err = s.Add(ctx, logger, 2, "other", newTestSSHKey(t), nil)
 	require.NoError(t, err)
 
 	keys, err := s.List(ctx, 1)
@@ -145,7 +145,7 @@ func deployKeysList(t *testing.T, ctx context.Context, s *DeployKeysStore) {
 func deployKeysTouch(t *testing.T, ctx context.Context, s *DeployKeysStore) {
 	setMockSSHForKeys(t)
 
-	key, err := s.Add(ctx, logx.NewNoopLogger(), 1, "deploy", newTestSSHKey(t))
+	key, err := s.Add(ctx, logx.NewNoopLogger(), 1, "deploy", newTestSSHKey(t), nil)
 	require.NoError(t, err)
 	err = s.db.Model(new(DeployKey)).Where("id = ?", key.ID).
 		Updates(map[string]any{"created_unix": 1, "updated_unix": 1}).Error
@@ -176,9 +176,9 @@ func deployKeysDelete(t *testing.T, ctx context.Context, s *DeployKeysStore) {
 	require.NoError(t, err)
 
 	content := newTestSSHKey(t)
-	key1, err := s.Add(ctx, logger, repo1.ID, "deploy", content)
+	key1, err := s.Add(ctx, logger, repo1.ID, "deploy", content, nil)
 	require.NoError(t, err)
-	key2, err := s.Add(ctx, logger, repo2.ID, "deploy", content)
+	key2, err := s.Add(ctx, logger, repo2.ID, "deploy", content, nil)
 	require.NoError(t, err)
 
 	// Users who are not admins of the repository cannot delete its keys.

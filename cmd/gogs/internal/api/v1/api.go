@@ -314,6 +314,7 @@ func RegisterRoutes(f *flamego.Flame) {
 						Post(bind(createDeployKeyRequest{}), createDeployKey)
 					f.Combo("/{id}").
 						Get(getDeployKey).
+						Patch(bind(updateDeployKeyRequest{}), updateDeployKey).
 						Delete(deleteDeploykey)
 				}, reqRepoAdmin())
 

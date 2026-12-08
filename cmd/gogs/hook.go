@@ -76,11 +76,29 @@ func runHookPreReceive(ctx context.Context, cmd *cli.Command) error {
 	buf := bytes.NewBuffer(nil)
 	var refCount int
 	defer func() { processSpan.SetAttributes(attribute.Int("git.refs.count", refCount)) }()
+
+	repoID, _ := strconv.ParseInt(os.Getenv(database.EnvRepoID), 10, 64)
+	deployKeyID, _ := strconv.ParseInt(os.Getenv(database.EnvDeployKeyID), 10, 64)
+	// The scope is reloaded for every receive, so revoking or changing the key
+	// takes effect on the next push without restarting anything.
+	var scopedDeployKey *database.DeployKey
+	if deployKeyID > 0 {
+		key, err := database.Handle.DeployKeys().GetByID(ctx, deployKeyID)
+		if err != nil {
+			fail(logger, "Deploy key access is no longer valid", "Get scoped deploy key [deploy_key_id: %d]: %v", deployKeyID, err)
+		}
+		if key.RepoID != repoID {
+			fail(logger, "Deploy key access is no longer valid", "Deploy key %d belongs to repo %d but the push is for repo %d", deployKeyID, key.RepoID, repoID)
+		}
+		scopedDeployKey = key
+	}
+
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
 		buf.Write(scanner.Bytes())
 		buf.WriteByte('\n')
-		if fields := bytes.Fields(scanner.Bytes()); len(fields) == 3 {
+		fields := bytes.Fields(scanner.Bytes())
+		if len(fields) == 3 {
 			refCount++
 		}
 
@@ -88,60 +106,78 @@ func runHookPreReceive(ctx context.Context, cmd *cli.Command) error {
 			continue
 		}
 
-		fields := bytes.Fields(scanner.Bytes())
 		if len(fields) != 3 {
 			continue
 		}
 		oldCommitID := string(fields[0])
 		newCommitID := string(fields[1])
+		refName := string(fields[2])
 		// Only branches are protected, a tag of the same name is not.
-		branchName, isBranch := strings.CutPrefix(string(fields[2]), git.RefsHeads)
-		if !isBranch {
-			continue
-		}
+		branchName, isBranch := strings.CutPrefix(refName, git.RefsHeads)
 
-		// Branch protection
-		repoID, _ := strconv.ParseInt(os.Getenv(database.EnvRepoID), 10, 64)
-		protectBranch, err := database.Handle.ProtectBranches().GetByName(ctx, repoID, branchName)
-		if err != nil {
-			if database.IsErrBranchNotExist(err) {
-				continue
+		if isBranch {
+			// Branch protection, applied on top of the deploy key scope.
+			protectBranch, err := database.Handle.ProtectBranches().GetByName(ctx, repoID, branchName)
+			if err != nil {
+				if !database.IsErrBranchNotExist(err) {
+					fail(logger, "Internal error", "Get protected branch [repo_id: %d, branch: %s]: %v", repoID, branchName, err)
+				}
+			} else if protectBranch.Protected {
+				userID, _ := strconv.ParseInt(os.Getenv(database.EnvAuthUserID), 10, 64)
+				denial, err := database.Handle.ProtectBranches().CheckPush(ctx, protectBranch, userID, false)
+				if err != nil {
+					fail(logger, "Internal error", "Check push [repo_id: %d, branch: %s, user_id: %d]: %v", repoID, branchName, userID, err)
+				}
+				switch denial {
+				case database.PushDeniedNotInAllowlist:
+					fail(logger, fmt.Sprintf("Branch '%s' is protected and you are not in the push allowlist", branchName), "")
+				case database.PushDeniedRequiresPullRequest:
+					fail(logger, fmt.Sprintf("Branch '%s' is protected and commits must be merged through pull request", branchName), "")
+				}
+
+				if git.IsEmptyID(newCommitID) {
+					fail(logger, fmt.Sprintf("Branch '%s' is protected from deletion", branchName), "")
+				}
+				// A branch being created, e.g., again after it was deleted, has no
+				// commits to lose.
+				if !git.IsEmptyID(oldCommitID) {
+					// A push that removes commits from the branch is a force push.
+					repoPath := database.RepoPath(os.Getenv(database.EnvRepoOwnerName), os.Getenv(database.EnvRepoName))
+					removedCommits, err := git.RepoRevListCount(ctx, repoPath, []string{oldCommitID, "^" + newCommitID})
+					if err != nil {
+						fail(logger, "Internal error", "Failed to detect force push: %v", err)
+					} else if removedCommits > 0 {
+						fail(logger, fmt.Sprintf("Branch '%s' is protected from force push", branchName), "")
+					}
+				}
 			}
-			fail(logger, "Internal error", "Get protected branch [repo_id: %d, branch: %s]: %v", repoID, branchName, err)
-		}
-		if !protectBranch.Protected {
-			continue
 		}
 
-		userID, _ := strconv.ParseInt(os.Getenv(database.EnvAuthUserID), 10, 64)
-		denial, err := database.Handle.ProtectBranches().CheckPush(ctx, protectBranch, userID, false)
-		if err != nil {
-			fail(logger, "Internal error", "Check push [repo_id: %d, branch: %s, user_id: %d]: %v", repoID, branchName, userID, err)
+		// Authorize each actual reference of the receive against the branch
+		// scope of the deploy key. The pre-receive hook runs once with every
+		// command and a non-zero exit rejects the whole receive, so a mixed push
+		// is atomic.
+		if scopedDeployKey != nil {
+			denial, message := scopedDeployKey.CheckRefUpdate(oldCommitID, newCommitID, refName)
+			if denial != "" {
+				fail(logger, message, "")
+			}
+			// Deletion of a scoped branch is denied by CheckRefUpdate. A force
+			// push of a protected branch was rejected above, so here the rewrite
+			// check covers unprotected branches within the scope.
+			if isBranch && !git.IsEmptyID(oldCommitID) && !git.IsEmptyID(newCommitID) {
+				repoPath := database.RepoPath(os.Getenv(database.EnvRepoOwnerName), os.Getenv(database.EnvRepoName))
+				removedCommits, err := git.RepoRevListCount(ctx, repoPath, []string{oldCommitID, "^" + newCommitID})
+				if err != nil {
+					fail(logger, "Internal error", "Failed to detect deploy key force push: %v", err)
+				} else if removedCommits > 0 {
+					fail(logger, fmt.Sprintf("Branch '%s' cannot be force pushed with a scoped deploy key", branchName), "")
+				}
+			}
 		}
-		switch denial {
-		case database.PushDeniedNotInAllowlist:
-			fail(logger, fmt.Sprintf("Branch '%s' is protected and you are not in the push allowlist", branchName), "")
-		case database.PushDeniedRequiresPullRequest:
-			fail(logger, fmt.Sprintf("Branch '%s' is protected and commits must be merged through pull request", branchName), "")
-		}
-
-		if git.IsEmptyID(newCommitID) {
-			fail(logger, fmt.Sprintf("Branch '%s' is protected from deletion", branchName), "")
-		}
-		// A branch being created, e.g., again after it was deleted, has no
-		// commits to lose.
-		if git.IsEmptyID(oldCommitID) {
-			continue
-		}
-
-		// A push that removes commits from the branch is a force push.
-		repoPath := database.RepoPath(os.Getenv(database.EnvRepoOwnerName), os.Getenv(database.EnvRepoName))
-		removedCommits, err := git.RepoRevListCount(ctx, repoPath, []string{oldCommitID, "^" + newCommitID})
-		if err != nil {
-			fail(logger, "Internal error", "Failed to detect force push: %v", err)
-		} else if removedCommits > 0 {
-			fail(logger, fmt.Sprintf("Branch '%s' is protected from force push", branchName), "")
-		}
+	}
+	if err := scanner.Err(); err != nil {
+		fail(logger, "Internal error", "Read pre-receive input: %v", err)
 	}
 
 	customHooksPath := filepath.Join(os.Getenv(database.EnvRepoCustomHooksPath), "pre-receive")

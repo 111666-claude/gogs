@@ -78,6 +78,10 @@ func handleAddKeyError(c *apiContext, err error) {
 type createDeployKeyRequest struct {
 	Title string `json:"title" binding:"Required"`
 	Key   string `json:"key" binding:"Required"`
+	// BranchPatterns optionally grants push access to branches matching the
+	// glob patterns, e.g., ["release/*"]. Empty or omitted keeps the key
+	// read-only.
+	BranchPatterns []string `json:"branch_patterns"`
 }
 
 func createDeployKey(c *apiContext, form createDeployKeyRequest) {
@@ -87,14 +91,63 @@ func createDeployKey(c *apiContext, form createDeployKeyRequest) {
 		return
 	}
 
-	key, err := database.Handle.DeployKeys().Add(c.Request().Context(), c.Logger, c.Repo.Repository.ID, form.Title, content)
+	key, err := database.Handle.DeployKeys().Add(c.Request().Context(), c.Logger, c.Repo.Repository.ID, form.Title, content, form.BranchPatterns)
 	if err != nil {
+		if isBranchPatternError(err) {
+			c.ErrorStatus(http.StatusUnprocessableEntity, err)
+			return
+		}
 		handleAddKeyError(c, err)
 		return
+	}
+	if err = c.Repo.Repository.SyncDelegateHooks(); err != nil {
+		c.Logger.Error("Failed to sync delegate hooks after adding deploy key", "repoID", c.Repo.Repository.ID, "deployKeyID", key.ID, "error", err)
 	}
 
 	apiLink := composeDeployKeysAPILink(c.Repo.Owner.Name + "/" + c.Repo.Repository.Name)
 	c.JSON(http.StatusCreated, toDeployKey(apiLink, key))
+}
+
+// updateDeployKeyRequest changes the branch scope of a deploy key. An empty
+// list removes the write scope and makes the key read-only.
+type updateDeployKeyRequest struct {
+	BranchPatterns []string `json:"branch_patterns"`
+}
+
+// updateDeployKey updates the optional branch scope of a deploy key.
+func updateDeployKey(c *apiContext, form updateDeployKeyRequest) {
+	key, err := database.Handle.DeployKeys().GetByID(c.Request().Context(), c.ParamInt64("id"))
+	if err != nil {
+		c.NotFoundOrError(err, "get deploy key by ID")
+		return
+	}
+	if key.RepoID != c.Repo.Repository.ID {
+		c.NotFound()
+		return
+	}
+
+	key, err = database.Handle.DeployKeys().UpdateBranchPatterns(c.Request().Context(), key.ID, form.BranchPatterns)
+	if err != nil {
+		if isBranchPatternError(err) {
+			c.ErrorStatus(http.StatusUnprocessableEntity, err)
+			return
+		}
+		c.Error(err, "update deploy key branch patterns")
+		return
+	}
+	if err = c.Repo.Repository.SyncDelegateHooks(); err != nil {
+		c.Logger.Error("Failed to sync delegate hooks after updating deploy key", "repoID", c.Repo.Repository.ID, "deployKeyID", key.ID, "error", err)
+	}
+
+	apiLink := composeDeployKeysAPILink(c.Repo.Owner.Name + "/" + c.Repo.Repository.Name)
+	c.JSONSuccess(toDeployKey(apiLink, key))
+}
+
+// isBranchPatternError reports whether the error is an invalid branch pattern
+// from NormalizeBranchPatterns, which is a client error.
+func isBranchPatternError(err error) bool {
+	var patternErr database.ErrDeployKeyBranchPattern
+	return errors.As(err, &patternErr)
 }
 
 // https://github.com/gogs/go-gogs-client/wiki/Repositories-Deploy-Keys#remove-a-deploy-key
@@ -117,6 +170,9 @@ func deleteDeploykey(c *apiContext) {
 			c.Error(err, "delete deploy key")
 		}
 		return
+	}
+	if err = c.Repo.Repository.SyncDelegateHooks(); err != nil {
+		c.Logger.Error("Failed to sync delegate hooks after deleting deploy key", "repoID", c.Repo.Repository.ID, "deployKeyID", key.ID, "error", err)
 	}
 
 	c.NoContent()

@@ -641,7 +641,14 @@ func getRepoDeployKeys(c flamego.Context, logger *logx.Logger, rc *repoAdminCont
 	}
 	items := make([]userSSHKey, 0, len(keys))
 	for _, k := range keys {
-		item := userSSHKey{ID: k.ID, Name: k.Name, Fingerprint: k.Fingerprint, CreatedAt: k.Created, IsRecentlyUsed: k.HasRecentActivity}
+		item := userSSHKey{
+			ID:             k.ID,
+			Name:           k.Name,
+			Fingerprint:    k.Fingerprint,
+			CreatedAt:      k.Created,
+			IsRecentlyUsed: k.HasRecentActivity,
+			BranchPatterns: k.ScopePatterns(),
+		}
 		if k.HasUsed {
 			item.LastUsedAt = &k.Updated
 		}
@@ -650,8 +657,39 @@ func getRepoDeployKeys(c flamego.Context, logger *logx.Logger, rc *repoAdminCont
 	return http.StatusOK, &userSSHKeys{Items: items}, nil
 }
 
-// postRepoDeployKey gives an SSH key read access to the repository.
-func postRepoDeployKey(c flamego.Context, logger *logx.Logger, l i18n.Locale, rc *repoAdminContext, req userSSHKeyRequest) (statusCode int, resp any, err error) {
+// repoDeployKeyRequest is the form for adding a repository deploy key. The
+// branch scope is a textarea with one glob pattern per line.
+type repoDeployKeyRequest struct {
+	Title          string `json:"title" validate:"required,max=50"`
+	Content        string `json:"content" validate:"required"`
+	BranchPatterns string `json:"branchPatterns"`
+}
+
+// repoDeployKeyScopeRequest updates only the branch scope of a deploy key.
+type repoDeployKeyScopeRequest struct {
+	BranchPatterns string `json:"branchPatterns"`
+}
+
+// branchPatternsFromTextarea splits the textarea value into patterns and
+// validates them. The store normalizes the list again on write.
+func branchPatternsFromTextarea(raw string) ([]string, error) {
+	patterns := database.ParseBranchPatterns(raw)
+	if _, err := database.NormalizeBranchPatterns(patterns); err != nil {
+		return nil, err
+	}
+	return patterns, nil
+}
+
+// scopeFieldError renders a validation error of the branch scope as a form
+// field error with the English source message translated around it.
+func scopeFieldError(l i18n.Locale, err error) (int, any) {
+	msg := l.Tr("repo::settings.deploy_key_scope_invalid", "error", err.Error())
+	return http.StatusBadRequest, &bindingErrorResponse{Fields: fieldErrors{"branchPatterns": &msg}}
+}
+
+// postRepoDeployKey gives an SSH key access to the repository, optionally
+// limited to the branches matching the given scope.
+func postRepoDeployKey(c flamego.Context, logger *logx.Logger, l i18n.Locale, rc *repoAdminContext, req repoDeployKeyRequest) (statusCode int, resp any, err error) {
 	content, err := database.CheckPublicKeyString(logger, req.Content)
 	if database.IsErrKeyCheckFailed(err) {
 		logger.Error("Failed to check deploy key", "repoID", rc.Repo.ID, "error", err)
@@ -663,7 +701,18 @@ func postRepoDeployKey(c flamego.Context, logger *logx.Logger, l i18n.Locale, rc
 		msg := l.Tr("form::invalid_ssh_key", "error", err)
 		return http.StatusBadRequest, &bindingErrorResponse{Fields: fieldErrors{"content": &msg}}, nil
 	}
-	if _, err = database.Handle.DeployKeys().Add(c.Request().Context(), logger, rc.Repo.ID, req.SSHTitle, content); err != nil {
+	patterns, err := branchPatternsFromTextarea(req.BranchPatterns)
+	if err != nil {
+		status, resp := scopeFieldError(l, err)
+		return status, resp, nil
+	}
+	key, err := database.Handle.DeployKeys().Add(c.Request().Context(), logger, rc.Repo.ID, req.Title, content, patterns)
+	if err != nil {
+		var patternErr database.ErrDeployKeyBranchPattern
+		if errors.As(err, &patternErr) {
+			status, resp := scopeFieldError(l, err)
+			return status, resp, nil
+		}
 		var msg string
 		switch {
 		case database.IsErrKeyAlreadyExist(err), database.IsErrDeployKeyAlreadyExist(err):
@@ -676,7 +725,45 @@ func postRepoDeployKey(c flamego.Context, logger *logx.Logger, l i18n.Locale, rc
 		logger.Error("Failed to add deploy key", "repoID", rc.Repo.ID, "error", err)
 		return http.StatusInternalServerError, nil, errors.Wrap(err, "add deploy key")
 	}
+	if err = rc.Repo.SyncDelegateHooks(); err != nil {
+		logger.Error("Failed to sync delegate hooks after adding deploy key", "repoID", rc.Repo.ID, "deployKeyID", key.ID, "error", err)
+	}
 	return http.StatusCreated, nil, nil
+}
+
+// patchRepoDeployKey updates the branch scope of a deploy key of the repository.
+func patchRepoDeployKey(c flamego.Context, logger *logx.Logger, l i18n.Locale, rc *repoAdminContext, req repoDeployKeyScopeRequest) (statusCode int, resp any, err error) {
+	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	key, err := database.Handle.DeployKeys().GetByID(c.Request().Context(), id)
+	if err != nil {
+		if database.IsErrDeployKeyNotExist(err) {
+			return http.StatusNotFound, nil, errors.New("key not found")
+		}
+		logger.Error("Failed to get deploy key", "keyID", id, "error", err)
+		return http.StatusInternalServerError, nil, errors.Wrap(err, "get deploy key")
+	}
+	if key.RepoID != rc.Repo.ID {
+		return http.StatusNotFound, nil, errors.New("key not found")
+	}
+	patterns, err := branchPatternsFromTextarea(req.BranchPatterns)
+	if err != nil {
+		status, resp := scopeFieldError(l, err)
+		return status, resp, nil
+	}
+	key, err = database.Handle.DeployKeys().UpdateBranchPatterns(c.Request().Context(), key.ID, patterns)
+	if err != nil {
+		var patternErr database.ErrDeployKeyBranchPattern
+		if errors.As(err, &patternErr) {
+			status, resp := scopeFieldError(l, err)
+			return status, resp, nil
+		}
+		logger.Error("Failed to update deploy key branch scope", "keyID", key.ID, "error", err)
+		return http.StatusInternalServerError, nil, errors.Wrap(err, "update deploy key branch scope")
+	}
+	if err = rc.Repo.SyncDelegateHooks(); err != nil {
+		logger.Error("Failed to sync delegate hooks after updating deploy key", "repoID", rc.Repo.ID, "deployKeyID", key.ID, "error", err)
+	}
+	return http.StatusNoContent, nil, nil
 }
 
 // deleteRepoDeployKey deletes a deploy key of the repository. Keys of other
@@ -697,6 +784,9 @@ func deleteRepoDeployKey(c flamego.Context, logger *logx.Logger, viewer *databas
 	if err = database.Handle.DeployKeys().Delete(c.Request().Context(), logger, viewer, key.ID); err != nil {
 		logger.Error("Failed to delete deploy key", "keyID", key.ID, "error", err)
 		return http.StatusInternalServerError, nil, errors.Wrap(err, "delete deploy key")
+	}
+	if err = rc.Repo.SyncDelegateHooks(); err != nil {
+		logger.Error("Failed to sync delegate hooks after deleting deploy key", "repoID", rc.Repo.ID, "deployKeyID", key.ID, "error", err)
 	}
 	return http.StatusNoContent, nil, nil
 }

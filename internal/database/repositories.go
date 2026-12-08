@@ -2338,23 +2338,24 @@ func writeDelegateHook(repoPath string, name git.HookName) error {
 // path needs, and removes the others, because Git starts a process for every
 // hook, and for the update hook, once for every reference a push updates. A
 // hook is needed when the repository has a custom hook of the same name. The
-// pre-receive hook is also needed when hasProtectedBranch reports that the
-// repository has a protected branch, because it enforces the protection.
+// pre-receive hook is also needed when hasBuiltInPreReceive reports that the
+// repository has a protected branch or a deploy key with a branch scope, because
+// it enforces those rules.
 //
 // Saving the protection of a branch, maybe in another process, installs the
 // pre-receive hook before it commits and syncs after it. So that a sync running
 // at the same time never leaves a protected branch without the hook, the
 // protection is checked again after the hook was removed, and the hook is put
 // back when a branch has been protected in the meantime.
-func syncDelegateHooks(repoPath string, hasProtectedBranch func() (bool, error)) error {
+func syncDelegateHooks(repoPath string, hasBuiltInPreReceive func() (bool, error)) error {
 	for _, name := range git.ServerSideHooks {
 		needed := osx.IsFile(filepath.Join(repoPath, "custom_hooks", string(name)))
 		if !needed && name == git.HookPreReceive {
-			protected, err := hasProtectedBranch()
+			hasRule, err := hasBuiltInPreReceive()
 			if err != nil {
 				return err
 			}
-			needed = protected
+			needed = hasRule
 		}
 		if needed {
 			if err := writeDelegateHook(repoPath, name); err != nil {
@@ -2370,11 +2371,11 @@ func syncDelegateHooks(repoPath string, hasProtectedBranch func() (bool, error))
 		if name != git.HookPreReceive {
 			continue
 		}
-		protected, err := hasProtectedBranch()
+		hasRule, err := hasBuiltInPreReceive()
 		if err != nil {
 			return err
 		}
-		if protected {
+		if hasRule {
 			if err = writeDelegateHook(repoPath, name); err != nil {
 				return err
 			}
@@ -2391,15 +2392,23 @@ func (r *Repository) SyncDelegateHooks() error {
 }
 
 func syncRepoDelegateHooks(db *gorm.DB, r *Repository) error {
-	hasProtectedBranch := func() (bool, error) {
-		var count int64
-		err := db.Model(new(ProtectBranch)).Where("repo_id = ? AND protected = ?", r.ID, true).Count(&count).Error
+	hasBuiltInPreReceive := func() (bool, error) {
+		var protectedCount int64
+		err := db.Model(new(ProtectBranch)).Where("repo_id = ? AND protected = ?", r.ID, true).Count(&protectedCount).Error
 		if err != nil {
 			return false, errors.Wrap(err, "check protected branches")
 		}
-		return count > 0, nil
+		if protectedCount > 0 {
+			return true, nil
+		}
+		var scopedKeyCount int64
+		err = db.Model(new(DeployKey)).Where("repo_id = ? AND branch_patterns <> ''", r.ID).Count(&scopedKeyCount).Error
+		if err != nil {
+			return false, errors.Wrap(err, "check scoped deploy keys")
+		}
+		return scopedKeyCount > 0, nil
 	}
-	if err := syncDelegateHooks(r.RepoPath(), hasProtectedBranch); err != nil {
+	if err := syncDelegateHooks(r.RepoPath(), hasBuiltInPreReceive); err != nil {
 		return err
 	}
 	if r.HasWiki() {

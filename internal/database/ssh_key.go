@@ -422,7 +422,12 @@ type DeployKey struct {
 	RepoID      int64  `gorm:"uniqueIndex:UQE_deploy_key_s;index:IDX_deploy_key_repo_id"`
 	Name        string `gorm:"size:255"`
 	Fingerprint string `gorm:"size:255"`
-	Content     string `json:"-" gorm:"-"`
+	// BranchPatterns is the newline-separated glob patterns of branch short
+	// names this key may push to, e.g., "release/*". Empty means the key has no
+	// write scope and stays read-only. The scope belongs to this repository-key
+	// relation, so the same public key in another repository keeps its own.
+	BranchPatterns string `gorm:"type:TEXT;not null;default:''"`
+	Content        string `json:"-" gorm:"-"`
 
 	Created           time.Time `json:"-" gorm:"-"`
 	CreatedUnix       int64
@@ -476,16 +481,17 @@ func checkDeployKey(tx *gorm.DB, keyID, repoID int64, name string) error {
 }
 
 // addDeployKey adds new key-repo relation.
-func addDeployKey(tx *gorm.DB, keyID, repoID int64, name, fingerprint string) (*DeployKey, error) {
+func addDeployKey(tx *gorm.DB, keyID, repoID int64, name, fingerprint, branchPatterns string) (*DeployKey, error) {
 	if err := checkDeployKey(tx, keyID, repoID, name); err != nil {
 		return nil, err
 	}
 
 	key := &DeployKey{
-		KeyID:       keyID,
-		RepoID:      repoID,
-		Name:        name,
-		Fingerprint: fingerprint,
+		KeyID:          keyID,
+		RepoID:         repoID,
+		Name:           name,
+		Fingerprint:    fingerprint,
+		BranchPatterns: branchPatterns,
 	}
 	return key, tx.Create(key).Error
 }

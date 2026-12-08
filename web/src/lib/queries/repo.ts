@@ -341,12 +341,28 @@ export function removeRepoCollaborator(owner: string, name: string, username: st
   return send("DELETE", repoSettingsURL(owner, name, `/collaborators/${encodeURIComponent(username)}`));
 }
 
-export async function fetchRepoDeployKeys(owner: string, name: string) {
-  return (await fetchJSON<{ items: SSHKey[] }>(repoSettingsURL(owner, name, "/keys"))).items;
+export interface DeployKey extends SSHKey {
+  // branchPatterns are the glob patterns of branches the key may push to.
+  // Empty or absent means the key is read-only.
+  branchPatterns?: string[];
 }
 
-export function addRepoDeployKey(owner: string, name: string, form: { title: string; content: string }) {
+export async function fetchRepoDeployKeys(owner: string, name: string) {
+  return (await fetchJSON<{ items: DeployKey[] }>(repoSettingsURL(owner, name, "/keys"))).items;
+}
+
+export function addRepoDeployKey(
+  owner: string,
+  name: string,
+  form: { title: string; content: string; branchPatterns: string },
+) {
   return submit<void>("POST", repoSettingsURL(owner, name, "/keys"), form);
+}
+
+export function updateRepoDeployKeyScope(owner: string, name: string, id: number, branchPatterns: string) {
+  return submit<void>("PATCH", repoSettingsURL(owner, name, `/keys/${encodeURIComponent(id)}`), {
+    branchPatterns,
+  });
 }
 
 export function deleteRepoDeployKey(owner: string, name: string, id: number) {

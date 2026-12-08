@@ -640,7 +640,7 @@ func repoSettingsPublicKey(t *testing.T) string {
 func repoSettingsSeedDeployKey(t *testing.T, repo *Repository, name string) *database.DeployKey {
 	t.Helper()
 
-	key, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, name, repoSettingsPublicKey(t))
+	key, err := database.Handle.DeployKeys().Add(t.Context(), logger, repo.ID, name, repoSettingsPublicKey(t), nil)
 	require.NoError(t, err)
 	return key
 }

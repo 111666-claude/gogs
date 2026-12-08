@@ -19,7 +19,7 @@ import { toast } from "sonner";
 import { AvatarForm } from "@/components/AvatarForm";
 import { CodeEditor } from "@/components/CodeEditor";
 import { ConfirmButton } from "@/components/ConfirmButton";
-import { CredentialRow, ROW_CLASS } from "@/components/CredentialRow";
+import { ROW_CLASS } from "@/components/CredentialRow";
 import { CheckboxField, FormAlert, FormField, RadioField } from "@/components/FormField";
 import { RepoHeader } from "@/components/RepoHeader";
 import { RichText } from "@/components/RichText";
@@ -38,9 +38,11 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { webContext } from "@/lib/context";
 import { usePageTitle } from "@/lib/page-title";
 import {
+  type DeployKey,
   type RepoAdvancedSettings,
   type RepoBranchSettingsData,
   type RepoCollaborator,
@@ -68,6 +70,7 @@ import {
   transferRepo,
   updateRepoAdvanced,
   updateRepoDefaultBranch,
+  updateRepoDeployKeyScope,
   updateRepoGitHook,
   updateRepoMirror,
   updateRepoProtectedBranch,
@@ -75,7 +78,6 @@ import {
   uploadRepoAvatar,
 } from "@/lib/queries/repo";
 import { formErrors } from "@/lib/queries/request";
-import type { SSHKey } from "@/lib/queries/settings";
 import { toastError } from "@/lib/toast-error";
 import { subUrl } from "@/lib/url";
 import { cn } from "@/lib/utils";
@@ -1317,19 +1319,185 @@ function CollaboratorRow({
   );
 }
 
-const DEPLOY_KEY_FIELDS = ["title", "content"] as const;
+const DEPLOY_KEY_FIELDS = ["title", "content", "branchPatterns"] as const;
 
-// RepoDeployKeys lists the SSH keys with read access to a repository, and adds
-// new ones.
-export function RepoDeployKeys({ owner, name, keys }: { owner: string; name: string; keys: SSHKey[] }) {
+// DeployKeyScope shows the branch patterns a deploy key may push to, or that it
+// is read-only.
+function DeployKeyScope({ patterns }: { patterns: string[] }) {
+  const { t } = useTranslation();
+  if (patterns.length === 0) {
+    return (
+      <span className="mt-1 block text-xs text-(--color-muted-foreground)">
+        {t("repo.settings.deploy_key_scope_read_only")}
+      </span>
+    );
+  }
+  return (
+    <span className="mt-1 flex flex-wrap items-center gap-1">
+      <span className="text-xs text-(--color-muted-foreground)">{t("repo.settings.deploy_key_branch_scope")}:</span>
+      {patterns.map((pattern) => (
+        <span
+          key={pattern}
+          className="rounded border border-(--color-border) bg-(--color-field) px-1.5 py-0.5 font-mono text-xs text-(--color-foreground)"
+        >
+          {pattern}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+// DeployKeyRow lists one deploy key with its scope and lets an administrator
+// edit the scope or delete the key.
+function DeployKeyRow({
+  owner,
+  name,
+  deployKey,
+  recentLabel,
+  deletion,
+}: {
+  owner: string;
+  name: string;
+  deployKey: DeployKey;
+  recentLabel: string;
+  deletion: { label: string; title: string; description: string; success: string };
+}) {
   const { t } = useTranslation();
   const router = useRouter();
-  const [form, setForm] = useState({ title: "", content: "" });
+  const [editing, setEditing] = useState(false);
+  const [scopeText, setScopeText] = useState(deployKey.branchPatterns?.join("\n") ?? "");
+  const saveScope = useMutation({
+    mutationFn: () => updateRepoDeployKeyScope(owner, name, deployKey.id, scopeText),
+    onSuccess: async () => {
+      toast.success(t("repo.settings.deploy_key_scope_updated"));
+      setEditing(false);
+      await router.invalidate();
+    },
+  });
+  const { fields, formError } = formErrors(saveScope.error);
+  const scopeID = `scope-${deployKey.id}`;
+  const dateFmt = new Intl.DateTimeFormat(webContext.lang, { year: "numeric", month: "short", day: "2-digit" });
+
+  const cancelEdit = () => {
+    setScopeText(deployKey.branchPatterns?.join("\n") ?? "");
+    setEditing(false);
+  };
+
+  return (
+    <li className={ROW_CLASS}>
+      <span className="flex min-w-0 flex-1 basis-56 items-start gap-3">
+        <KeyRound className="mt-0.5 size-5 shrink-0 text-(--color-muted-foreground)" aria-hidden />
+        <span className="min-w-0">
+          <span className="flex items-center gap-2">
+            <span className="min-w-0 font-semibold wrap-anywhere">{deployKey.name}</span>
+            {deployKey.isRecentlyUsed ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    role="img"
+                    aria-label={recentLabel}
+                    tabIndex={0}
+                    className="size-2.5 shrink-0 rounded-full bg-(--color-success)"
+                  />
+                </TooltipTrigger>
+                <TooltipContent>{recentLabel}</TooltipContent>
+              </Tooltip>
+            ) : null}
+          </span>
+          <span className="block font-mono text-xs wrap-anywhere text-(--color-muted-foreground)">
+            {deployKey.fingerprint}
+          </span>
+          <DeployKeyScope patterns={deployKey.branchPatterns ?? []} />
+          <span className="mt-1 block text-xs text-(--color-muted-foreground)">
+            {t("settings.add_on")} {dateFmt.format(new Date(deployKey.createdAt))}
+            {" · "}
+            {deployKey.lastUsedAt
+              ? `${t("settings.last_used")} ${dateFmt.format(new Date(deployKey.lastUsedAt))}`
+              : t("settings.no_activity")}
+          </span>
+          {editing ? (
+            <form
+              className="mt-3 flex flex-col gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                saveScope.mutate();
+              }}
+            >
+              <FormAlert message={formError} />
+              <label htmlFor={scopeID} className="text-sm font-medium">
+                {t("repo.settings.deploy_key_branch_scope")}
+              </label>
+              <textarea
+                id={scopeID}
+                name="branchPatterns"
+                rows={3}
+                spellCheck={false}
+                placeholder={t("repo.settings.deploy_key_branch_scope_placeholder")}
+                aria-invalid={"branchPatterns" in fields || undefined}
+                className={TEXTAREA_CLASS}
+                value={scopeText}
+                onChange={(e) => setScopeText(e.target.value)}
+              />
+              {fields.branchPatterns ? (
+                <p className="text-sm text-(--color-destructive)">{fields.branchPatterns}</p>
+              ) : (
+                <p className="text-sm text-(--color-muted-foreground)">
+                  {t("repo.settings.deploy_key_branch_scope_desc")}
+                </p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" size="sm" disabled={saveScope.isPending}>
+                  {t("repo.settings.deploy_key_scope_save")}
+                </Button>
+                <Button type="button" variant="outline" size="sm" onClick={cancelEdit}>
+                  {t("repo.settings.deploy_key_scope_cancel")}
+                </Button>
+              </div>
+            </form>
+          ) : null}
+        </span>
+      </span>
+      <span className="flex flex-wrap items-center gap-2">
+        {!editing ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label={`${t("repo.settings.deploy_key_edit_scope")} ${deployKey.name}`}
+            onClick={() => setEditing(true)}
+          >
+            <Pencil className="size-3.5" aria-hidden />
+            {t("repo.settings.deploy_key_edit_scope")}
+          </Button>
+        ) : null}
+        <ConfirmButton
+          label={deletion.label}
+          ariaLabel={`${deletion.label} ${deployKey.name}`}
+          title={deletion.title}
+          description={deletion.description}
+          size="sm"
+          action={() => deleteRepoDeployKey(owner, name, deployKey.id)}
+          onDone={async () => {
+            toast.success(deletion.success);
+            await router.invalidate();
+          }}
+        />
+      </span>
+    </li>
+  );
+}
+
+// RepoDeployKeys lists the SSH keys with access to a repository, shows their
+// branch scopes, and adds new ones.
+export function RepoDeployKeys({ owner, name, keys }: { owner: string; name: string; keys: DeployKey[] }) {
+  const { t } = useTranslation();
+  const router = useRouter();
+  const [form, setForm] = useState({ title: "", content: "", branchPatterns: "" });
   const add = useMutation({
     mutationFn: () => addRepoDeployKey(owner, name, form),
     onSuccess: async () => {
       toast.success(t("repo.settings.add_key_success", { name: form.title }));
-      setForm({ title: "", content: "" });
+      setForm({ title: "", content: "", branchPatterns: "" });
       await router.invalidate();
     },
     onError: (err) => focusOnError(err, DEPLOY_KEY_FIELDS),
@@ -1348,17 +1516,17 @@ export function RepoDeployKeys({ owner, name, keys }: { owner: string; name: str
       {keys.length ? (
         <ul>
           {keys.map((key) => (
-            <CredentialRow
+            <DeployKeyRow
               key={key.id}
-              item={key}
-              detail={key.fingerprint}
+              owner={owner}
+              name={name}
+              deployKey={key}
               recentLabel={t("settings.key_state_desc")}
               deletion={{
                 label: t("settings.delete_key"),
                 title: t("repo.settings.deploy_key_deletion"),
                 description: t("repo.settings.deploy_key_deletion_desc"),
                 success: t("repo.settings.deploy_key_deletion_success"),
-                action: () => deleteRepoDeployKey(owner, name, key.id),
               }}
             />
           ))}
@@ -1399,6 +1567,24 @@ export function RepoDeployKeys({ owner, name, keys }: { owner: string; name: str
                 className={TEXTAREA_CLASS}
                 value={form.content}
                 onChange={(e) => setForm({ ...form, content: e.target.value })}
+              />
+            </FormField>
+            <FormField
+              id="branchPatterns"
+              label={t("repo.settings.deploy_key_branch_scope")}
+              helper={t("repo.settings.deploy_key_branch_scope_desc")}
+              error={fields.branchPatterns}
+              invalid={"branchPatterns" in fields}
+            >
+              <textarea
+                id="branchPatterns"
+                name="branchPatterns"
+                rows={3}
+                spellCheck={false}
+                placeholder={t("repo.settings.deploy_key_branch_scope_placeholder")}
+                className={TEXTAREA_CLASS}
+                value={form.branchPatterns}
+                onChange={(e) => setForm({ ...form, branchPatterns: e.target.value })}
               />
             </FormField>
             <div>

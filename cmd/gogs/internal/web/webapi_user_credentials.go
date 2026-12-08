@@ -129,6 +129,9 @@ type userSSHKey struct {
 	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
 	// IsRecentlyUsed is true for keys used in the last 7 days.
 	IsRecentlyUsed bool `json:"isRecentlyUsed"`
+	// BranchPatterns is the branch scope of a repository deploy key. It is
+	// empty or omitted for personal keys and read-only deploy keys.
+	BranchPatterns []string `json:"branchPatterns,omitempty"`
 }
 
 type userSSHKeys struct {

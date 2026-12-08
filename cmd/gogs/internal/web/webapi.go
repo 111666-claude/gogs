@@ -366,7 +366,8 @@ func mountWebAPIRoutes(f *flamego.Flame) {
 				f.Combo("/collaborators/{username}").
 					Patch(bindJSON(repoCollaboratorModeRequest{}), patchRepoCollaborator).
 					Delete(deleteRepoCollaborator)
-				f.Combo("/keys").Get(getRepoDeployKeys).Post(bindJSON(userSSHKeyRequest{}), postRepoDeployKey)
+				f.Combo("/keys").Get(getRepoDeployKeys).Post(bindJSON(repoDeployKeyRequest{}), postRepoDeployKey)
+				f.Patch("/keys/{id}", bindJSON(repoDeployKeyScopeRequest{}), patchRepoDeployKey)
 				f.Delete("/keys/{id}", deleteRepoDeployKey)
 				f.Group("", func() {
 					f.Get("/branches", getRepoBranchSettings)

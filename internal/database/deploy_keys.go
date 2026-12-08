@@ -22,15 +22,20 @@ func newDeployKeysStore(db *gorm.DB) *DeployKeysStore {
 	return &DeployKeysStore{db: db}
 }
 
-// Add gives the public key of given content read access to the repository as a
+// Add gives the public key of given content access to the repository as a
 // deploy key. The content must already be checked by CheckPublicKeyString.
-// Repositories that use the same key share one public key, whatever the
-// comments of their contents. It returns
-// ErrKeyAlreadyExist when the content is used by a user key,
+// branchPatterns optionally grants push access to branches matching the glob
+// patterns; empty patterns keep the key read-only. Repositories that use the
+// same key share one public key, whatever the comments of their contents. It
+// returns ErrKeyAlreadyExist when the content is used by a user key,
 // ErrDeployKeyAlreadyExist when the repository already has the key, and
 // ErrDeployKeyNameAlreadyUsed when the repository has a key of the same name.
-func (s *DeployKeysStore) Add(ctx context.Context, logger *logx.Logger, repoID int64, name, content string) (*DeployKey, error) {
+func (s *DeployKeysStore) Add(ctx context.Context, logger *logx.Logger, repoID int64, name, content string, branchPatterns []string) (*DeployKey, error) {
 	fingerprint, err := publicKeyFingerprint(content)
+	if err != nil {
+		return nil, err
+	}
+	patterns, err := NormalizeBranchPatterns(branchPatterns)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +45,7 @@ func (s *DeployKeysStore) Add(ctx context.Context, logger *logx.Logger, repoID i
 	// the same key at the same time makes the first attempt violate that, and the
 	// second attempt then finds the public key the other one added.
 	for attempt := 1; ; attempt++ {
-		key, added, err := s.add(ctx, repoID, name, content, fingerprint)
+		key, added, err := s.add(ctx, repoID, name, content, fingerprint, patterns)
 		if err != nil {
 			if attempt == 1 && isUniqueViolation(err) {
 				continue
@@ -61,7 +66,7 @@ func (s *DeployKeysStore) Add(ctx context.Context, logger *logx.Logger, repoID i
 
 // add adds the deploy key in one transaction, and returns the public key it
 // added, if any.
-func (s *DeployKeysStore) add(ctx context.Context, repoID int64, name, content, fingerprint string) (key *DeployKey, added *PublicKey, _ error) {
+func (s *DeployKeysStore) add(ctx context.Context, repoID int64, name, content, fingerprint, branchPatterns string) (key *DeployKey, added *PublicKey, _ error) {
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := checkKeyContent(tx, fingerprint, content); err != nil {
 			return err
@@ -90,7 +95,7 @@ func (s *DeployKeysStore) add(ctx context.Context, repoID int64, name, content, 
 			return errors.Wrap(err, "get existing key")
 		}
 
-		key, err = addDeployKey(tx, pkey.ID, repoID, name, pkey.Fingerprint)
+		key, err = addDeployKey(tx, pkey.ID, repoID, name, pkey.Fingerprint, branchPatterns)
 		return err
 	})
 	if err != nil {
@@ -189,6 +194,26 @@ func (s *DeployKeysStore) Touch(ctx context.Context, id int64) error {
 		Where("id = ?", id).
 		Update("updated_unix", s.db.NowFunc().Unix()).
 		Error
+}
+
+// UpdateBranchPatterns replaces the branch scope of the deploy key with given
+// ID. Empty patterns remove the write scope and make the key read-only again.
+// It returns the updated key with its content.
+func (s *DeployKeysStore) UpdateBranchPatterns(ctx context.Context, id int64, patterns []string) (*DeployKey, error) {
+	raw, err := NormalizeBranchPatterns(patterns)
+	if err != nil {
+		return nil, err
+	}
+	key, err := s.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.db.WithContext(ctx).Model(new(DeployKey)).Where("id = ?", id).
+		Update("branch_patterns", raw).Error; err != nil {
+		return nil, errors.Wrap(err, "update branch patterns")
+	}
+	key.BranchPatterns = raw
+	return key, nil
 }
 
 // Delete deletes the deploy key with given ID, and its public key when no other

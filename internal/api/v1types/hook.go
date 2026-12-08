@@ -20,4 +20,7 @@ type RepositoryDeployKey struct {
 	Title    string    `json:"title"`
 	Created  time.Time `json:"created_at"`
 	ReadOnly bool      `json:"read_only"`
+	// BranchPatterns are the glob patterns of branch short names the key may
+	// push to. Empty means the key is read-only.
+	BranchPatterns []string `json:"branch_patterns"`
 }

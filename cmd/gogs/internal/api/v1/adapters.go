@@ -125,13 +125,15 @@ func toRepositoryHook(w *database.Webhook) *v1types.RepositoryHook {
 }
 
 func toDeployKey(apiLink string, key *database.DeployKey) *v1types.RepositoryDeployKey {
+	patterns := key.ScopePatterns()
 	return &v1types.RepositoryDeployKey{
-		ID:       key.ID,
-		Key:      key.Content,
-		URL:      apiLink + strconv.FormatInt(key.ID, 10),
-		Title:    key.Name,
-		Created:  key.Created,
-		ReadOnly: true, // All deploy keys are read-only.
+		ID:             key.ID,
+		Key:            key.Content,
+		URL:            apiLink + strconv.FormatInt(key.ID, 10),
+		Title:          key.Name,
+		Created:        key.Created,
+		ReadOnly:       len(patterns) == 0,
+		BranchPatterns: patterns,
 	}
 }
 
