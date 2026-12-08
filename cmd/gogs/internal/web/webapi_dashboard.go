@@ -240,15 +240,16 @@ type dashboardIssueUser struct {
 
 type dashboardIssue struct {
 	// Repo is the full name of the repository, e.g., "owner/name".
-	Repo         string                `json:"repo"`
-	Index        int64                 `json:"index"`
-	Title        string                `json:"title"`
-	IsClosed     bool                  `json:"isClosed"`
-	CommentCount int                   `json:"commentCount"`
-	Labels       []dashboardIssueLabel `json:"labels"`
-	Poster       dashboardIssueUser    `json:"poster"`
-	Assignee     *dashboardIssueUser   `json:"assignee,omitempty"`
-	CreatedAt    time.Time             `json:"createdAt"`
+	Repo           string                `json:"repo"`
+	Index          int64                 `json:"index"`
+	Title          string                `json:"title"`
+	IsClosed       bool                  `json:"isClosed"`
+	IsConfidential bool                  `json:"isConfidential,omitempty"`
+	CommentCount   int                   `json:"commentCount"`
+	Labels         []dashboardIssueLabel `json:"labels"`
+	Poster         dashboardIssueUser    `json:"poster"`
+	Assignee       *dashboardIssueUser   `json:"assignee,omitempty"`
+	CreatedAt      time.Time             `json:"createdAt"`
 }
 
 type dashboardIssueRepo struct {
@@ -386,6 +387,7 @@ func listDashboardIssues(logger *logx.Logger, c flamego.Context, viewer *databas
 		IsClosed: isClosed,
 		IsPull:   isPull,
 		SortType: c.Query("sort"),
+		ViewerID: viewer.ID,
 	}
 	switch filterMode {
 	case database.FilterModeYourRepos:
@@ -408,14 +410,15 @@ func listDashboardIssues(logger *logx.Logger, c flamego.Context, viewer *databas
 	items := make([]dashboardIssue, 0, len(issues))
 	for _, issue := range issues {
 		item := dashboardIssue{
-			Repo:         issue.Repo.FullName(),
-			Index:        issue.Index,
-			Title:        issue.Title,
-			IsClosed:     issue.IsClosed,
-			CommentCount: issue.NumComments,
-			Labels:       make([]dashboardIssueLabel, 0, len(issue.Labels)),
-			Poster:       dashboardIssueUser{Name: issue.Poster.Name, AvatarURL: issue.Poster.AvatarURLPath()},
-			CreatedAt:    issue.Created.UTC(),
+			Repo:           issue.Repo.FullName(),
+			Index:          issue.Index,
+			Title:          issue.Title,
+			IsClosed:       issue.IsClosed,
+			IsConfidential: issue.IsConfidential,
+			CommentCount:   issue.NumComments,
+			Labels:         make([]dashboardIssueLabel, 0, len(issue.Labels)),
+			Poster:         dashboardIssueUser{Name: issue.Poster.Name, AvatarURL: issue.Poster.AvatarURLPath()},
+			CreatedAt:      issue.Created.UTC(),
 		}
 		for _, label := range issue.Labels {
 			item.Labels = append(item.Labels, toIssueLabel(label))
@@ -426,7 +429,7 @@ func listDashboardIssues(logger *logx.Logger, c flamego.Context, viewer *databas
 		items = append(items, item)
 	}
 
-	stats, err := database.Handle.Issues().UserStats(c.Request().Context(), repoID, owner.ID, repoIDs, filterMode, isPull)
+	stats, err := database.Handle.Issues().UserStats(c.Request().Context(), repoID, owner.ID, viewer.ID, repoIDs, filterMode, isPull)
 	if err != nil {
 		logger.Error("Failed to count issues of user", "userID", owner.ID, "error", err)
 		return http.StatusInternalServerError, nil, errors.Wrap(err, "count issues")

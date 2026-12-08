@@ -438,7 +438,7 @@ func issuesUserStats(t *testing.T, ctx context.Context, s *IssuesStore) {
 
 	stats := func(repoID int64, repoIDs []int64, filterMode FilterMode) *IssueStats {
 		t.Helper()
-		got, err := s.UserStats(ctx, repoID, 10, repoIDs, filterMode, false)
+		got, err := s.UserStats(ctx, repoID, 10, 10, repoIDs, filterMode, false)
 		require.NoError(t, err)
 		return got
 	}
@@ -452,7 +452,7 @@ func issuesUserStats(t *testing.T, ctx context.Context, s *IssuesStore) {
 	got = stats(0, nil, FilterModeCreate)
 	assert.Equal(t, &IssueStats{OpenCount: 2, ClosedCount: 1, YourReposCount: 0, AssignCount: 2, CreateCount: 2}, got)
 
-	got, err := s.UserStats(ctx, 1, 10, nil, FilterModeAssign, true)
+	got, err := s.UserStats(ctx, 1, 10, 10, nil, FilterModeAssign, true)
 	require.NoError(t, err)
 	assert.Equal(t, &IssueStats{OpenCount: 1, ClosedCount: 0, YourReposCount: 1, AssignCount: 1, CreateCount: 1}, got)
 }

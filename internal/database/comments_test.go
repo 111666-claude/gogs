@@ -233,11 +233,11 @@ func commentsList(t *testing.T, ctx context.Context, s *CommentsStore) {
 	require.NoError(t, err)
 	assert.Equal(t, []int64{c1.ID, c3.ID}, commentIDs(got))
 
-	got, err = s.ListByRepoID(ctx, repo.ID, 0)
+	got, err = s.ListByRepoID(ctx, repo.ID, 0, 0)
 	require.NoError(t, err)
 	assert.Equal(t, []int64{c1.ID, c2a.ID, c2b.ID, c2c.ID, c3.ID}, commentIDs(got))
 
-	got, err = s.ListByRepoID(ctx, repo.ID, 201)
+	got, err = s.ListByRepoID(ctx, repo.ID, 201, 0)
 	require.NoError(t, err)
 	assert.Equal(t, []int64{c1.ID, c3.ID}, commentIDs(got))
 

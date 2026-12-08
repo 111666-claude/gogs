@@ -1,8 +1,20 @@
 import { useMutation, useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
-import { CircleCheck, CircleDot, Download, GitCommitHorizontal, GitMerge, Pencil, Plus, Trash2 } from "lucide-react";
+import {
+  CircleCheck,
+  CircleDot,
+  Download,
+  GitCommitHorizontal,
+  GitMerge,
+  Lock,
+  LockOpen,
+  Pencil,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 
 import { ConfirmButton } from "@/components/ConfirmButton";
 import { AttachFilesButton, IssueMeta, MarkdownEditor, SidebarSection } from "@/components/IssueForm";
@@ -22,6 +34,7 @@ import {
   type RepoIssueData,
   createRepoIssueComment,
   deleteRepoIssueComment,
+  makeRepoIssuePublic,
   repoHeaderQuery,
   setRepoIssueAssignee,
   setRepoIssueClosed,
@@ -121,6 +134,12 @@ export function IssueHeader({
           <Icon className="size-4" aria-hidden />
           {t(pill.label)}
         </span>
+        {data.confidential ? (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-(--color-warning)/15 px-3 py-1 font-medium text-(--color-warning)">
+            <Lock className="size-4" aria-hidden />
+            {t("repo.issues.confidential")}
+          </span>
+        ) : null}
         <span className="min-w-0 wrap-anywhere">{summary}</span>
       </div>
     </>
@@ -274,7 +293,20 @@ function IssueTitle({ issueRef, data }: { issueRef: IssueRef; data: RepoIssueDat
       <h1 className="text-2xl font-semibold wrap-anywhere">
         {data.title} <span className="font-normal text-(--color-muted-foreground)">#{data.index}</span>
       </h1>
-      <div className="flex shrink-0 gap-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {data.confidential && issueRef.kind === "issues" && data.viewerCanWrite ? (
+          <ConfirmButton
+            label={t("repo.issues.make_public")}
+            title={t("repo.issues.make_public")}
+            description={t("repo.issues.make_public_confirm_desc")}
+            size="sm"
+            action={() => makeRepoIssuePublic(issueRef)}
+            onDone={async () => {
+              toast.success(t("repo.issues.made_public"));
+              await router.invalidate();
+            }}
+          />
+        ) : null}
         {data.viewerCanEdit ? (
           <Button
             type="button"
@@ -581,6 +613,11 @@ function TimelineEvent({ comment }: { comment: IssueComment }) {
   const event = {
     reopen: { icon: CircleDot, text: t("repo.issues.reopened_at"), className: "text-(--color-success)" },
     close: { icon: CircleCheck, text: t("repo.issues.closed_at"), className: "text-(--color-destructive)" },
+    confidentiality: {
+      icon: LockOpen,
+      text: t("repo.issues.confidentiality_event"),
+      className: "text-(--color-warning)",
+    },
     commit_ref: {
       icon: GitCommitHorizontal,
       text: t("repo.issues.commit_ref_at"),

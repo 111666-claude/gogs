@@ -206,6 +206,8 @@ func activityHeadline(l i18n.Locale, act *database.Action) string {
 		headline = l.Tr("action::close_pull_request", "repoLink", repoLink, "index", index, "repo", repoPath)
 	case database.ActionReopenPullRequest:
 		headline = l.Tr("action::reopen_pull_request", "repoLink", repoLink, "index", index, "repo", repoPath)
+	case database.ActionUnconfidentialIssue:
+		headline = l.Tr("action::unconfidential_issue", "repoLink", repoLink, "index", index, "repo", repoPath)
 	case database.ActionCreateBranch:
 		headline = l.Tr("action::create_branch", "repoLink", repoLink, "refLink", refLink, "ref", ref, "repo", repoPath)
 	case database.ActionDeleteBranch:
@@ -277,6 +279,8 @@ func toActivityFeed(ctx context.Context, logger *logx.Logger, l i18n.Locale, act
 				item.CompareURL = conf.Server.Subpath + "/" + push.CompareURL
 			}
 		case database.ActionCreateIssue, database.ActionCreatePullRequest:
+			item.Title = issueInfo(act)
+		case database.ActionUnconfidentialIssue:
 			item.Title = issueInfo(act)
 		case database.ActionCommentIssue:
 			item.Title = act.GetIssueTitle()

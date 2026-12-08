@@ -101,6 +101,22 @@ func getRepoHeader(c flamego.Context, logger *logx.Logger, repoCtx *repoContext)
 		ViewerIsWatching:    database.Handle.Repositories().IsWatching(c.Request().Context(), repoCtx.Viewer.ID(), repo.ID),
 		ViewerIsStarring:    database.Handle.Repositories().IsStarring(c.Request().Context(), repoCtx.Viewer.ID(), repo.ID),
 	}
+	// The tab badge must not count confidential issues the viewer cannot see.
+	// The denormalized counter stays for repositories with an external tracker
+	// or a disabled tracker, whose issues are not served here.
+	if repo.EnableIssues && !repo.EnableExternalTracker {
+		visibleStats, err := database.Handle.Issues().Stats(c.Request().Context(), &database.IssueStatsOptions{
+			RepoID:     repo.ID,
+			FilterMode: database.FilterModeYourRepos,
+			IsPull:     false,
+			ViewerID:   repoCtx.Viewer.ID(),
+		})
+		if err != nil {
+			logger.Error("Failed to count visible issues", "repoID", repo.ID, "error", err)
+			return http.StatusInternalServerError, nil, errors.Wrap(err, "count visible issues")
+		}
+		resp.OpenIssueCount = int(visibleStats.OpenCount)
+	}
 	if repoCtx.Viewer.CanRead() {
 		resp.DefaultBranch = repo.DefaultBranch
 		resp.CloneLinks = repoCloneLinksOf(owner.Name, repo.Name, false)

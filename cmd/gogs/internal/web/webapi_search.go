@@ -438,7 +438,11 @@ func getIssueSearch(c flamego.Context, logger *logx.Logger, viewer *database.Use
 
 	// 🚨 SECURITY: Check what the viewer can see of each repository, like the
 	// issue and the pull request lists do.
-	opts := database.SearchIssuesOptions{Keyword: keyword, Limit: issueSearchLimit}
+	viewerID := int64(0)
+	if viewer != nil {
+		viewerID = viewer.ID
+	}
+	opts := database.SearchIssuesOptions{Keyword: keyword, Limit: issueSearchLimit, ViewerID: viewerID}
 	repos := make(map[int64]*database.Repository, len(candidates))
 	for _, repo := range candidates {
 		access := newViewer(ctx, logger, viewer, repo.Owner, repo)

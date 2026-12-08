@@ -28,6 +28,9 @@ type Issue struct {
 	Created     time.Time        `json:"created_at"`
 	Updated     time.Time        `json:"updated_at"`
 	PullRequest *PullRequestMeta `json:"pull_request"`
+	// Confidential is true when the issue is a confidential security report.
+	// The field is only present in responses the viewer is authorized to read.
+	Confidential bool `json:"confidential"`
 }
 
 type IssueLabel struct {

@@ -92,6 +92,11 @@ func listRepoIssues(c flamego.Context, logger *logx.Logger, viewer *database.Use
 	if viewer != nil {
 		viewerID = viewer.ID
 	}
+	// The confidential-issue scope treats an anonymous visitor as ID 0.
+	visibilityViewerID := viewerID
+	if visibilityViewerID < 0 {
+		visibilityViewerID = 0
+	}
 	labels := c.Query("labels")
 	milestoneID := c.QueryInt64("milestone")
 	isClosed := c.Query("state") == "closed"
@@ -105,6 +110,7 @@ func listRepoIssues(c flamego.Context, logger *logx.Logger, viewer *database.Use
 		AssigneeID:  assigneeID,
 		FilterMode:  filterMode,
 		IsPull:      isPull,
+		ViewerID:    visibilityViewerID,
 	})
 	if err != nil {
 		logger.Error("Failed to count issues", "repoID", repo.ID, "error", err)
@@ -120,6 +126,7 @@ func listRepoIssues(c flamego.Context, logger *logx.Logger, viewer *database.Use
 
 	issues, err := database.Handle.Issues().List(c.Request().Context(), &database.IssuesOptions{
 		UserID:      viewerID,
+		ViewerID:    visibilityViewerID,
 		AssigneeID:  assigneeID,
 		RepoID:      repo.ID,
 		PosterID:    posterID,
@@ -149,14 +156,15 @@ func listRepoIssues(c flamego.Context, logger *logx.Logger, viewer *database.Use
 	for _, issue := range issues {
 		item := repoIssue{
 			dashboardIssue: dashboardIssue{
-				Repo:         repo.FullName(),
-				Index:        issue.Index,
-				Title:        issue.Title,
-				IsClosed:     issue.IsClosed,
-				CommentCount: issue.NumComments,
-				Labels:       make([]dashboardIssueLabel, 0, len(issue.Labels)),
-				Poster:       dashboardIssueUser{Name: issue.Poster.Name, AvatarURL: issue.Poster.AvatarURLPath()},
-				CreatedAt:    issue.Created.UTC(),
+				Repo:           repo.FullName(),
+				Index:          issue.Index,
+				Title:          issue.Title,
+				IsClosed:       issue.IsClosed,
+				IsConfidential: issue.IsConfidential,
+				CommentCount:   issue.NumComments,
+				Labels:         make([]dashboardIssueLabel, 0, len(issue.Labels)),
+				Poster:         dashboardIssueUser{Name: issue.Poster.Name, AvatarURL: issue.Poster.AvatarURLPath()},
+				CreatedAt:      issue.Created.UTC(),
 			},
 		}
 		for _, label := range issue.Labels {

@@ -67,6 +67,12 @@ func injectRepoIssue(c flamego.Context, logger *logx.Logger, repoCtx *repoContex
 		writeErrorResponse(w, http.StatusNotFound, errors.New("issue does not exist"))
 		return
 	}
+	// A confidential issue is indistinguishable from a missing one to viewers
+	// outside its audience, so the direct URL and ID probing get a 404.
+	if !issue.CanViewConfidential(repoCtx.Viewer.ID(), repoCtx.Viewer.CanWrite()) {
+		writeErrorResponse(w, http.StatusNotFound, errors.New("issue does not exist"))
+		return
+	}
 	// Changes to the issue notify webhooks about the repository and its owner.
 	repo.Owner = repoCtx.Owner
 	issue.Repo = repo
@@ -185,10 +191,11 @@ type issueComment struct {
 }
 
 var issueCommentTypes = map[database.CommentType]string{
-	database.CommentTypeComment:   "comment",
-	database.CommentTypeReopen:    "reopen",
-	database.CommentTypeClose:     "close",
-	database.CommentTypeCommitRef: "commit_ref",
+	database.CommentTypeComment:         "comment",
+	database.CommentTypeReopen:          "reopen",
+	database.CommentTypeClose:           "close",
+	database.CommentTypeCommitRef:       "commit_ref",
+	database.CommentTypeConfidentiality: "confidentiality",
 }
 
 type issueAttachmentSettings struct {
@@ -279,13 +286,14 @@ func attachmentSettings(lim attachmentLimits) *issueAttachmentSettings {
 }
 
 type repoIssueView struct {
-	Index       int64     `json:"index"`
-	Title       string    `json:"title"`
-	IsClosed    bool      `json:"isClosed"`
-	Poster      issueUser `json:"poster"`
-	CreatedAt   time.Time `json:"createdAt"`
-	ContentHTML string    `json:"contentHTML"`
-	Content     string    `json:"content"`
+	Index          int64     `json:"index"`
+	Title          string    `json:"title"`
+	IsClosed       bool      `json:"isClosed"`
+	IsConfidential bool      `json:"isConfidential"`
+	Poster         issueUser `json:"poster"`
+	CreatedAt      time.Time `json:"createdAt"`
+	ContentHTML    string    `json:"contentHTML"`
+	Content        string    `json:"content"`
 	// ContentHash is the SHA-256 of Content, which a change made from it sends
 	// back as PreviousContentHash.
 	ContentHash string            `json:"contentHash"`
@@ -330,17 +338,18 @@ func toRepoIssueView(ctx context.Context, logger *logx.Logger, viewer *database.
 	}
 	commits := markup.ResolveCommits(metas, docs...)
 	resp = &repoIssueView{
-		Index:       issue.Index,
-		Title:       issue.Title,
-		IsClosed:    issue.IsClosed,
-		Poster:      toIssueUser(issue.Poster),
-		CreatedAt:   issue.Created.UTC(),
-		ContentHTML: markAppLinks(markup.MarkdownWithCommits(issue.Content, repo.Link(), metas, commits), repo),
-		Content:     issue.Content,
-		ContentHash: cryptox.SHA256(issue.Content),
-		Attachments: toIssueAttachments(issue.Attachments, issue.Content),
-		Comments:    make([]issueComment, 0, len(issue.Comments)),
-		Labels:      make([]dashboardIssueLabel, 0, len(issue.Labels)),
+		Index:          issue.Index,
+		Title:          issue.Title,
+		IsClosed:       issue.IsClosed,
+		IsConfidential: issue.IsConfidential,
+		Poster:         toIssueUser(issue.Poster),
+		CreatedAt:      issue.Created.UTC(),
+		ContentHTML:    markAppLinks(markup.MarkdownWithCommits(issue.Content, repo.Link(), metas, commits), repo),
+		Content:        issue.Content,
+		ContentHash:    cryptox.SHA256(issue.Content),
+		Attachments:    toIssueAttachments(issue.Attachments, issue.Content),
+		Comments:       make([]issueComment, 0, len(issue.Comments)),
+		Labels:         make([]dashboardIssueLabel, 0, len(issue.Labels)),
 
 		ViewerCanEdit:  viewer != nil && viewerCanEditIssue(repoCtx, issue),
 		ViewerCanWrite: repoCtx.Viewer.CanWrite(),
@@ -530,6 +539,34 @@ func putRepoIssueClosed(c flamego.Context, logger *logx.Logger, l i18n.Locale, v
 
 func deleteRepoIssueClosed(c flamego.Context, logger *logx.Logger, l i18n.Locale, viewer *database.User, repoCtx *repoContext, issue *database.Issue) (statusCode int, resp any, err error) {
 	return setRepoIssueClosed(c, logger, l, viewer, repoCtx, issue, false)
+}
+
+type repoIssueMakePublicRequest struct {
+	// Confirm must be true. The web UI asks the maintainer to confirm the
+	// consequence before sending it.
+	Confirm bool `json:"confirm"`
+}
+
+// postRepoIssueMakePublic lifts the confidential status of an issue. Only
+// repository writers and above may do it, and the request must carry the
+// explicit confirmation. The store publishes the single announcement of the
+// change.
+func postRepoIssueMakePublic(c flamego.Context, logger *logx.Logger, l i18n.Locale, viewer *database.User, repoCtx *repoContext, issue *database.Issue, req repoIssueMakePublicRequest) (statusCode int, resp any, err error) {
+	if !req.Confirm {
+		msg := l.Tr("repo::issues.confidential_confirm_required")
+		return http.StatusBadRequest, &bindingErrorResponse{Fields: fieldErrors{"confirm": &msg}}, nil
+	}
+	if !repoCtx.Viewer.CanWrite() {
+		return http.StatusForbidden, nil, errors.New("only maintainers can make a confidential issue public")
+	}
+	if !issue.IsConfidential {
+		return http.StatusConflict, nil, errors.New("issue is not confidential")
+	}
+	if err = database.Handle.Issues().LiftConfidential(c.Request().Context(), logger, viewer, repoCtx.Repo, issue); err != nil {
+		logger.Error("Failed to make confidential issue public", "issueID", issue.ID, "error", err)
+		return http.StatusInternalServerError, nil, errors.Wrap(err, "make issue public")
+	}
+	return http.StatusNoContent, nil, nil
 }
 
 type repoIssueLabelsRequest struct {
@@ -1046,6 +1083,9 @@ func getRepoNewIssue(c flamego.Context, logger *logx.Logger, repoCtx *repoContex
 type repoNewIssueRequest struct {
 	Title   string `json:"title"`
 	Content string `json:"content"`
+	// IsConfidential marks the issue as a security report visible only to its
+	// poster and repository writers.
+	IsConfidential bool `json:"isConfidential"`
 	// LabelIDs, MilestoneID and AssigneeID are only set by writers.
 	LabelIDs    []int64 `json:"labelIDs"`
 	MilestoneID int64   `json:"milestoneID"`
@@ -1192,6 +1232,9 @@ func postRepoIssue(c flamego.Context, logger *logx.Logger, l i18n.Locale, viewer
 		}
 		return statusCode, resp, err
 	}
+	// The confidential flag is only accepted on the issue tracker, never on
+	// pull requests, which share the request builder.
+	issue.IsConfidential = req.IsConfidential
 	if tmpl != nil && !repoCtx.Viewer.CanWrite() {
 		// Like on GitHub, the labels and assignees of the template apply to
 		// issues of anyone. Writers choose them on the form instead.

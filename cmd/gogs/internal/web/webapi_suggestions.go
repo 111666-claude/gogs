@@ -65,6 +65,7 @@ func getRepoIssueSuggestions(c flamego.Context, logger *logx.Logger, repoCtx *re
 		IncludeIssues: includeIssues,
 		IncludePulls:  includePulls,
 		Limit:         10,
+		ViewerID:      repoCtx.Viewer.ID(),
 	})
 	if err != nil {
 		logger.Error("Failed to suggest issues", "repoID", repo.ID, "error", err)

@@ -39,10 +39,14 @@ type Issue struct {
 	AssigneeID      int64
 	Assignee        *User `json:"-" gorm:"-"`
 	IsClosed        bool
-	IsRead          bool         `json:"-" gorm:"-"`
-	IsPull          bool         // Indicates whether it is a pull request or not.
-	PullRequest     *PullRequest `json:"-" gorm:"-"`
-	NumComments     int
+	IsRead          bool `json:"-" gorm:"-"`
+	IsPull          bool // Indicates whether it is a pull request or not.
+	// IsConfidential marks an issue as a security report that only its poster
+	// and users with write access to the repository may see. Old issues keep
+	// the zero value and behave as ordinary public issues.
+	IsConfidential bool
+	PullRequest    *PullRequest `json:"-" gorm:"-"`
+	NumComments    int
 
 	Deadline     time.Time `json:"-" gorm:"-"`
 	DeadlineUnix int64
@@ -111,16 +115,17 @@ func (issue *Issue) APIFormat() *v1types.Issue {
 	}
 
 	apiIssue := &v1types.Issue{
-		ID:       issue.ID,
-		Index:    issue.Index,
-		Poster:   issue.Poster.APIFormat(),
-		Title:    issue.Title,
-		Body:     issue.Content,
-		Labels:   apiLabels,
-		State:    issue.State(),
-		Comments: issue.NumComments,
-		Created:  issue.Created,
-		Updated:  issue.Updated,
+		ID:           issue.ID,
+		Index:        issue.Index,
+		Poster:       issue.Poster.APIFormat(),
+		Title:        issue.Title,
+		Body:         issue.Content,
+		Labels:       apiLabels,
+		State:        issue.State(),
+		Comments:     issue.NumComments,
+		Created:      issue.Created,
+		Updated:      issue.Updated,
+		Confidential: issue.IsConfidential,
 	}
 
 	if issue.Milestone != nil {
@@ -191,6 +196,10 @@ type IssuesOptions struct {
 	IsPull      bool
 	Labels      string
 	SortType    string
+	// ViewerID is the user the list is rendered for, or 0 for an anonymous
+	// visitor. Confidential issues are filtered to their poster and to users
+	// with write access to their repository.
+	ViewerID int64
 }
 
 // SuggestIssuesOptions is the options for SuggestIssues.
@@ -202,6 +211,9 @@ type SuggestIssuesOptions struct {
 	IncludeIssues bool
 	IncludePulls  bool
 	Limit         int
+	// ViewerID is the user the suggestions are rendered for, or 0 for an
+	// anonymous visitor.
+	ViewerID int64
 }
 
 // SearchIssuesOptions narrows down a search of issues and pull requests.
@@ -214,6 +226,9 @@ type SearchIssuesOptions struct {
 	// with or without "#", the issue with that number matches first.
 	Keyword string
 	Limit   int
+	// ViewerID is the user the search is rendered for, or 0 for an anonymous
+	// visitor.
+	ViewerID int64
 }
 
 // IssueUser represents an issue-user relation.
@@ -268,6 +283,9 @@ type IssueStatsOptions struct {
 	AssigneeID  int64
 	FilterMode  FilterMode
 	IsPull      bool
+	// ViewerID is the user the stats are rendered for, or 0 for an anonymous
+	// visitor. It excludes confidential issues the viewer may not see.
+	ViewerID int64
 }
 
 // IssuesStore is the storage layer for issues and pull requests of
@@ -301,7 +319,7 @@ func (s *IssuesStore) Create(ctx context.Context, logger *logx.Logger, repo *Rep
 		return errors.Wrap(err, "create issue")
 	}
 
-	err = newActionsStore(s.db).notifyWatchers(ctx, &Action{
+	action := &Action{
 		ActUserID:    issue.Poster.ID,
 		ActUserName:  issue.Poster.Name,
 		OpType:       ActionCreateIssue,
@@ -310,7 +328,14 @@ func (s *IssuesStore) Create(ctx context.Context, logger *logx.Logger, repo *Rep
 		RepoUserName: repo.Owner.Name,
 		RepoName:     repo.Name,
 		IsPrivate:    repo.IsPrivate,
-	})
+	}
+	if issue.IsConfidential {
+		// A confidential report must not appear in the activity feeds of
+		// watchers who cannot handle it.
+		err = s.notifyConfidentialWatchers(ctx, action, repo, issue)
+	} else {
+		err = newActionsStore(s.db).notifyWatchers(ctx, action)
+	}
 	if err != nil {
 		logger.Error("Failed to notify watchers", "error", err)
 	}
@@ -654,7 +679,7 @@ func (s *IssuesStore) buildListQuery(ctx context.Context, opts *IssuesOptions) *
 			db = db.Where("issue_user.uid = ?", opts.UserID)
 		}
 	}
-	return db
+	return applyConfidentialVisibility(db, "issue", opts.ViewerID)
 }
 
 // Count returns the number of issues that match given options.
@@ -721,6 +746,7 @@ func (s *IssuesStore) Suggest(ctx context.Context, opts SuggestIssuesOptions) ([
 	if opts.IncludeIssues != opts.IncludePulls {
 		db = db.Where("is_pull = ?", opts.IncludePulls)
 	}
+	db = applyConfidentialVisibility(db, "", opts.ViewerID)
 
 	keyword := strings.TrimSpace(opts.Keyword)
 	if keyword != "" {
@@ -765,17 +791,20 @@ func (s *IssuesStore) Search(ctx context.Context, opts SearchIssuesOptions) ([]*
 	if len(opts.PullRepoIDs) > 0 {
 		scope = scope.Or("is_pull = ? AND repo_id IN ?", true, opts.PullRepoIDs)
 	}
+	// The repository ID lists already reflect repository-level read access;
+	// this applies the confidential-issue audience on top.
+	visible := applyConfidentialVisibility(db, "", opts.ViewerID)
 
 	issues := make([]*Issue, 0, opts.Limit)
 	if index, err := strconv.ParseInt(strings.TrimPrefix(keyword, "#"), 10, 64); err == nil && index > 0 {
-		err = db.Where(scope).Where(db.Statement.Quote("index")+" = ?", index).Limit(opts.Limit).Find(&issues).Error
+		err = visible.Where(scope).Where(db.Statement.Quote("index")+" = ?", index).Limit(opts.Limit).Find(&issues).Error
 		if err != nil {
 			return nil, errors.Wrap(err, "find by index")
 		}
 	}
 
 	var byTitle []*Issue
-	err := db.Where(scope).
+	err := visible.Where(scope).
 		Where("LOWER(name) LIKE ?", "%"+strings.ToLower(keyword)+"%").
 		Order("is_closed ASC, updated_unix DESC").
 		Limit(opts.Limit).
@@ -836,6 +865,8 @@ func (s *IssuesStore) Stats(ctx context.Context, opts *IssueStatsOptions) (*Issu
 		return &IssueStats{}, nil
 	}
 
+	db = applyConfidentialVisibility(db, "issue", opts.ViewerID)
+
 	stats := &IssueStats{}
 	var err error
 	stats.OpenCount, stats.ClosedCount, err = countOpenClosed(db)
@@ -845,16 +876,17 @@ func (s *IssuesStore) Stats(ctx context.Context, opts *IssueStatsOptions) (*Issu
 // UserStats returns the numbers of open issues assigned to and created by the
 // user with given ID, and of those in given repositories, and the numbers of
 // open and closed issues for given filter mode. A repository ID that is not 0
-// takes precedence over repository IDs.
-func (s *IssuesStore) UserStats(ctx context.Context, repoID, userID int64, repoIDs []int64, filterMode FilterMode, isPull bool) (*IssueStats, error) {
+// takes precedence over repository IDs. viewerID is the user the counts are
+// rendered for, so confidential issues outside their audience are excluded.
+func (s *IssuesStore) UserStats(ctx context.Context, repoID, userID, viewerID int64, repoIDs []int64, filterMode FilterMode, isPull bool) (*IssueStats, error) {
 	inRepos := func(repoIDs []int64) *gorm.DB {
 		db := s.db.WithContext(ctx).Model(new(Issue)).Where("issue.is_pull = ?", isPull)
 		if repoID > 0 {
-			return db.Where("issue.repo_id = ?", repoID)
+			db = db.Where("issue.repo_id = ?", repoID)
 		} else if len(repoIDs) > 0 {
-			return db.Where("issue.repo_id IN ?", repoIDs)
+			db = db.Where("issue.repo_id IN ?", repoIDs)
 		}
-		return db
+		return applyConfidentialVisibility(db, "issue", viewerID)
 	}
 	assigned := inRepos(nil).Where("issue.assignee_id = ?", userID)
 	created := inRepos(nil).Where("issue.poster_id = ?", userID)

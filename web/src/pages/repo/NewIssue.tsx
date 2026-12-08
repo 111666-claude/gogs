@@ -74,6 +74,7 @@ export function RepoNewIssue({
             template={options.template}
             label={t("repo.issues.new")}
             submitLabel={t("repo.issues.create")}
+            showConfidential
             title={search.title ?? options.template?.title ?? ""}
             // The issue template wins over the content in the URL.
             content={options.template ? options.template.body : options.content || (search.content ?? "")}
@@ -175,6 +176,7 @@ export function NewIssueForm({
   content: initialContent,
   create,
   onCreated,
+  showConfidential = false,
 }: {
   owner: string;
   name: string;
@@ -187,12 +189,16 @@ export function NewIssueForm({
   content: string;
   create: (form: RepoNewIssueForm) => Promise<{ index: number }>;
   onCreated: (index: number) => Promise<void>;
+  // showConfidential renders the confidential report checkbox. It is enabled
+  // only on the issue form; the pull request form reuses this component.
+  showConfidential?: boolean;
 }) {
   const { t } = useTranslation();
   const repoRef = { owner, name };
   const form = template?.form;
   const [title, setTitle] = useState(initialTitle);
   const [content, setContent] = useState(initialContent);
+  const [confidential, setConfidential] = useState(false);
   const [fieldValues, setFieldValues] = useState(() => initialFieldValues(form ?? []));
   // Writers start with the labels and the assignee of the template, and can
   // change them.
@@ -217,6 +223,7 @@ export function NewIssueForm({
       create({
         title,
         content: form ? "" : content,
+        confidential: showConfidential ? confidential : undefined,
         labelIDs,
         milestoneID,
         assigneeID,
@@ -305,6 +312,17 @@ export function NewIssueForm({
               </p>
             ) : null}
           </div>
+          {showConfidential ? (
+            <div className="mt-4">
+              <CheckboxField
+                id="new-issue-confidential"
+                label={t("repo.issues.confidential")}
+                description={t("repo.issues.confidential_desc")}
+                checked={confidential}
+                onChange={setConfidential}
+              />
+            </div>
+          ) : null}
           {form ? (
             <div className="mt-4 flex flex-col gap-6">
               {form.map((field, i) => (

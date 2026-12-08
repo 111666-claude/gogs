@@ -125,11 +125,30 @@ func NewMailerIssue(issue *Issue) email.Issue {
 // This function sends two lists of emails:
 // 1. Repository watchers, users who participated in comments and the assignee.
 // 2. Users who are not in 1. but get mentioned in current issue/comment.
+// For a confidential issue, only its poster and users with write access to the
+// repository receive mail, so the subject line and the issue content never
+// reach someone who cannot read it.
 func mailIssueCommentToParticipants(logger *logx.Logger, tx *gorm.DB, issue *Issue, doer *User, mentions []string) error {
 	ctx := context.TODO()
 
 	if !conf.User.EnableEmailNotification {
 		return nil
+	}
+
+	var allowed map[int64]struct{}
+	if issue.IsConfidential {
+		var err error
+		allowed, err = newIssuesStore(tx).confidentialRecipientIDs(ctx, issue.Repo, issue)
+		if err != nil {
+			return errors.Wrap(err, "list confidential recipients")
+		}
+	}
+	canMail := func(userID int64) bool {
+		if allowed == nil {
+			return true
+		}
+		_, ok := allowed[userID]
+		return ok
 	}
 
 	watchers, err := newReposStore(tx).ListWatches(ctx, issue.RepoID)
@@ -150,7 +169,7 @@ func mailIssueCommentToParticipants(logger *logx.Logger, tx *gorm.DB, issue *Iss
 	tos := make([]string, 0, len(watchers)) // List of email addresses.
 	names := make([]string, 0, len(watchers))
 	for i := range watchers {
-		if watchers[i].UserID == doer.ID {
+		if watchers[i].UserID == doer.ID || !canMail(watchers[i].UserID) {
 			continue
 		}
 
@@ -166,7 +185,7 @@ func mailIssueCommentToParticipants(logger *logx.Logger, tx *gorm.DB, issue *Iss
 		names = append(names, to.Name)
 	}
 	for i := range participants {
-		if participants[i].ID == doer.ID {
+		if participants[i].ID == doer.ID || !canMail(participants[i].ID) {
 			continue
 		} else if strx.ContainsFold(names, participants[i].Name) {
 			continue
@@ -175,7 +194,7 @@ func mailIssueCommentToParticipants(logger *logx.Logger, tx *gorm.DB, issue *Iss
 		tos = append(tos, participants[i].Email)
 		names = append(names, participants[i].Name)
 	}
-	if issue.Assignee != nil && issue.Assignee.ID != doer.ID {
+	if issue.Assignee != nil && issue.Assignee.ID != doer.ID && canMail(issue.Assignee.ID) {
 		if !strx.ContainsFold(names, issue.Assignee.Name) {
 			tos = append(tos, issue.Assignee.Email)
 			names = append(names, issue.Assignee.Name)
@@ -194,6 +213,23 @@ func mailIssueCommentToParticipants(logger *logx.Logger, tx *gorm.DB, issue *Iss
 		}
 
 		toUsernames = append(toUsernames, mentions[i])
+	}
+	if allowed != nil && len(toUsernames) > 0 {
+		// Mentions may name users outside the confidential audience; resolve
+		// them and keep only those allowed to read the issue.
+		var mentioned []*User
+		err = tx.WithContext(ctx).Model(&User{}).
+			Where("lower_name IN ? AND type = ?", toUsernames, UserTypeIndividual).
+			Find(&mentioned).Error
+		if err != nil {
+			return errors.Wrap(err, "list mentioned users")
+		}
+		toUsernames = toUsernames[:0]
+		for _, u := range mentioned {
+			if _, ok := allowed[u.ID]; ok {
+				toUsernames = append(toUsernames, u.LowerName)
+			}
+		}
 	}
 
 	tos, err = Handle.Users().GetMailableEmailsByUsernames(ctx, toUsernames)

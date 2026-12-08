@@ -8,9 +8,8 @@ import (
 )
 
 func listIssueLabels(c *apiContext) {
-	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, c.ParamInt64("index"))
-	if err != nil {
-		c.NotFoundOrError(err, "get issue by index")
+	issue, ok := getVisibleIssueByIndex(c, c.ParamInt64("index"))
+	if !ok {
 		return
 	}
 
@@ -26,9 +25,8 @@ type issueLabelsRequest struct {
 }
 
 func addIssueLabels(c *apiContext, form issueLabelsRequest) {
-	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, c.ParamInt64("index"))
-	if err != nil {
-		c.NotFoundOrError(err, "get issue by index")
+	issue, ok := getVisibleIssueByIndex(c, c.ParamInt64("index"))
+	if !ok {
 		return
 	}
 
@@ -57,9 +55,8 @@ func addIssueLabels(c *apiContext, form issueLabelsRequest) {
 }
 
 func deleteIssueLabel(c *apiContext) {
-	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, c.ParamInt64("index"))
-	if err != nil {
-		c.NotFoundOrError(err, "get issue by index")
+	issue, ok := getVisibleIssueByIndex(c, c.ParamInt64("index"))
+	if !ok {
 		return
 	}
 
@@ -82,9 +79,8 @@ func deleteIssueLabel(c *apiContext) {
 }
 
 func replaceIssueLabels(c *apiContext, form issueLabelsRequest) {
-	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, c.ParamInt64("index"))
-	if err != nil {
-		c.NotFoundOrError(err, "get issue by index")
+	issue, ok := getVisibleIssueByIndex(c, c.ParamInt64("index"))
+	if !ok {
 		return
 	}
 
@@ -113,9 +109,8 @@ func replaceIssueLabels(c *apiContext, form issueLabelsRequest) {
 }
 
 func clearIssueLabels(c *apiContext) {
-	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, c.ParamInt64("index"))
-	if err != nil {
-		c.NotFoundOrError(err, "get issue by index")
+	issue, ok := getVisibleIssueByIndex(c, c.ParamInt64("index"))
+	if !ok {
 		return
 	}
 

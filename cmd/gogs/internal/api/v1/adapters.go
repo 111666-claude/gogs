@@ -182,16 +182,17 @@ func toIssue(issue *database.Issue) *v1types.Issue {
 	}
 
 	apiIssue := &v1types.Issue{
-		ID:       issue.ID,
-		Index:    issue.Index,
-		Poster:   toUser(issue.Poster),
-		Title:    issue.Title,
-		Body:     issue.Content,
-		Labels:   labels,
-		State:    issueState(issue.IsClosed),
-		Comments: issue.NumComments,
-		Created:  issue.Created,
-		Updated:  issue.Updated,
+		ID:           issue.ID,
+		Index:        issue.Index,
+		Poster:       toUser(issue.Poster),
+		Title:        issue.Title,
+		Body:         issue.Content,
+		Labels:       labels,
+		State:        issueState(issue.IsClosed),
+		Comments:     issue.NumComments,
+		Created:      issue.Created,
+		Updated:      issue.Updated,
+		Confidential: issue.IsConfidential,
 	}
 
 	if issue.Milestone != nil {

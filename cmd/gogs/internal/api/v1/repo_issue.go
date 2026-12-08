@@ -40,6 +40,7 @@ func listUserIssues(c *apiContext) {
 		AssigneeID: c.User.ID,
 		Page:       c.queryPage(conf.UI.IssuePagingNum),
 		IsClosed:   v1types.IssueStateType(c.Query("state")) == v1types.IssueStateClosed,
+		ViewerID:   c.UserID(),
 	}
 
 	queryIssues(c, &opts)
@@ -50,27 +51,44 @@ func listIssues(c *apiContext) {
 		RepoID:   c.Repo.Repository.ID,
 		Page:     c.queryPage(conf.UI.IssuePagingNum),
 		IsClosed: v1types.IssueStateType(c.Query("state")) == v1types.IssueStateClosed,
+		ViewerID: c.UserID(),
 	}
 
 	queryIssues(c, &opts)
 }
 
-func getIssue(c *apiContext) {
-	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, c.ParamInt64("index"))
+// getVisibleIssueByIndex loads the issue of the route and hides a
+// confidential issue from viewers outside its audience with a 404, the same
+// response as for a missing issue.
+func getVisibleIssueByIndex(c *apiContext, index int64) (*database.Issue, bool) {
+	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, index)
 	if err != nil {
 		c.NotFoundOrError(err, "get issue by index")
+		return nil, false
+	}
+	if !issue.CanViewConfidential(c.UserID(), c.Repo.IsWriter()) {
+		c.NotFound()
+		return nil, false
+	}
+	return issue, true
+}
+
+func getIssue(c *apiContext) {
+	issue, ok := getVisibleIssueByIndex(c, c.ParamInt64("index"))
+	if !ok {
 		return
 	}
 	c.JSONSuccess(toIssue(issue))
 }
 
 type createIssueRequest struct {
-	Title     string  `json:"title" binding:"Required"`
-	Body      string  `json:"body"`
-	Assignee  string  `json:"assignee"`
-	Milestone int64   `json:"milestone"`
-	Labels    []int64 `json:"labels"`
-	Closed    bool    `json:"closed"`
+	Title        string  `json:"title" binding:"Required"`
+	Body         string  `json:"body"`
+	Assignee     string  `json:"assignee"`
+	Milestone    int64   `json:"milestone"`
+	Labels       []int64 `json:"labels"`
+	Closed       bool    `json:"closed"`
+	Confidential bool    `json:"confidential"`
 }
 
 // isAssignable returns true if issues of the repository can be assigned to the
@@ -85,11 +103,12 @@ func isAssignable(ctx context.Context, repo *database.Repository, u *database.Us
 
 func createIssue(c *apiContext, form createIssueRequest) {
 	issue := &database.Issue{
-		RepoID:   c.Repo.Repository.ID,
-		Title:    form.Title,
-		PosterID: c.User.ID,
-		Poster:   c.User,
-		Content:  form.Body,
+		RepoID:         c.Repo.Repository.ID,
+		Title:          form.Title,
+		PosterID:       c.User.ID,
+		Poster:         c.User,
+		Content:        form.Body,
+		IsConfidential: form.Confidential,
 	}
 
 	if c.Repo.IsWriter() {
@@ -141,17 +160,17 @@ func createIssue(c *apiContext, form createIssueRequest) {
 }
 
 type editIssueRequest struct {
-	Title     string  `json:"title"`
-	Body      *string `json:"body"`
-	Assignee  *string `json:"assignee"`
-	Milestone *int64  `json:"milestone"`
-	State     *string `json:"state"`
+	Title        string  `json:"title"`
+	Body         *string `json:"body"`
+	Assignee     *string `json:"assignee"`
+	Milestone    *int64  `json:"milestone"`
+	State        *string `json:"state"`
+	Confidential *bool   `json:"confidential"`
 }
 
 func editIssue(c *apiContext, form editIssueRequest) {
-	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, c.ParamInt64("index"))
-	if err != nil {
-		c.NotFoundOrError(err, "get issue by index")
+	issue, ok := getVisibleIssueByIndex(c, c.ParamInt64("index"))
+	if !ok {
 		return
 	}
 
@@ -160,9 +179,30 @@ func editIssue(c *apiContext, form editIssueRequest) {
 		return
 	}
 
+	// Confidentiality is chosen at creation. Removing it publishes the issue
+	// and its single announcement, and only a repository writer may confirm
+	// that the report is ready to be public.
+	if form.Confidential != nil {
+		switch {
+		case !issue.IsConfidential && *form.Confidential:
+			c.ErrorStatus(http.StatusBadRequest, errors.New("confidential status can only be set when creating an issue"))
+			return
+		case issue.IsConfidential && !*form.Confidential:
+			if !c.Repo.IsWriter() {
+				c.Status(http.StatusForbidden)
+				return
+			}
+			if err := database.Handle.Issues().LiftConfidential(c.Request().Context(), c.Logger, c.User, c.Repo.Repository, issue); err != nil {
+				c.Error(err, "lift confidential issue")
+				return
+			}
+		}
+	}
+
 	// Stopping midway, e.g., when the client disconnects, would leave a partial
 	// change behind.
 	ctx := context.WithoutCancel(c.Request().Context())
+	var err error
 	if len(form.Title) > 0 {
 		issue.Title = form.Title
 	}

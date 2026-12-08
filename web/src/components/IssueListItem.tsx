@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { CircleCheck, CircleDot, GitPullRequest, GitPullRequestClosed, MessageSquare } from "lucide-react";
+import { CircleCheck, CircleDot, GitPullRequest, GitPullRequestClosed, Lock, MessageSquare } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -81,6 +81,17 @@ export function IssueListItem({
               {issue.title}
             </Link>
           )}
+          {issue.confidential ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="ml-1.5 inline-flex max-w-full items-center gap-1 rounded-full border border-(--color-border) px-2 py-0.5 align-text-bottom text-xs/5 font-medium text-(--color-muted-foreground)">
+                  <Lock className="size-3 shrink-0 text-(--color-warning)" aria-hidden />
+                  <span className="truncate">{t("repo.issues.confidential")}</span>
+                </span>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs">{t("repo.issues.confidential_desc")}</TooltipContent>
+            </Tooltip>
+          ) : null}
           {issue.labels.map((label) => {
             const chip = (
               <span

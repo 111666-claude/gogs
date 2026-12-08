@@ -494,7 +494,10 @@ func mountWebAPIRoutes(f *flamego.Flame) {
 				f.Put("/assignee", bindJSON(repoIssueIDRequest{}), putRepoIssueAssignee)
 			}, withRepoWriter)
 		}
-		f.Group("/issues/{index}", issueChanges, withRepoIssues, withRepoIssue)
+		f.Group("/issues/{index}", func() {
+			issueChanges()
+			f.Post("/make-public", bindJSON(repoIssueMakePublicRequest{}), postRepoIssueMakePublic)
+		}, withRepoIssues, withRepoIssue)
 		f.Group("/pulls", func() {
 			f.Get("/new/{range: **}", getRepoNewPull)
 			f.Post("", bindJSON(repoNewPullRequest{}), postRepoPull)

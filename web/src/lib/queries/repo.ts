@@ -637,7 +637,7 @@ export interface IssueAttachment {
 
 export interface IssueComment {
   id: number;
-  type: "comment" | "reopen" | "close" | "commit_ref";
+  type: "comment" | "reopen" | "close" | "commit_ref" | "confidentiality";
   poster: IssueUser;
   createdAt: string;
   // contentHTML is the rendered content of a comment, or the link to the
@@ -671,6 +671,7 @@ export interface RepoIssueData extends IssueMetaOptions {
   index: number;
   title: string;
   isClosed: boolean;
+  confidential: boolean;
   poster: IssueUser;
   createdAt: string;
   contentHTML: string;
@@ -755,6 +756,9 @@ export function fetchRepoNewIssue(owner: string, name: string, template?: string
 export interface RepoNewIssueForm {
   title: string;
   content: string;
+  // confidential marks the issue as a security report visible only to its
+  // reporter and repository writers. Only the issue form sends it.
+  confidential?: boolean;
   labelIDs: number[];
   milestoneID: number;
   assigneeID: number;
@@ -795,6 +799,14 @@ export function updateRepoIssue(
 
 export function setRepoIssueClosed(issue: IssueRef, closed: boolean) {
   return send(closed ? "PUT" : "DELETE", issueURL(issue, "/closed"));
+}
+
+// makeRepoIssuePublic lifts the confidential status of an issue. The caller
+// must have shown the confirmation dialog, and the server requires the explicit
+// confirm flag and writer access. The server publishes the single
+// notification of the change.
+export function makeRepoIssuePublic(issue: IssueRef) {
+  return submit<void>("POST", issueURL(issue, "/make-public"), { confirm: true });
 }
 
 export function createRepoIssueComment(issue: IssueRef, form: { content: string; attachments: string[] }) {

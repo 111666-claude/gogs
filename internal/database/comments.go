@@ -32,6 +32,11 @@ const (
 	CommentTypeCommentRef
 	// Reference from a pull request.
 	CommentTypePullRef
+	// CommentTypeConfidentiality records that a confidential issue was made
+	// ordinary by a maintainer. Its content is empty; the event text is
+	// rendered from the comment type and the doer. Appended after the
+	// persisted reference types to keep their numeric values stable.
+	CommentTypeConfidentiality
 )
 
 type CommentTag int
@@ -234,6 +239,10 @@ func (s *CommentsStore) create(ctx context.Context, logger *logx.Logger, opts *C
 		if err != nil {
 			return nil, errors.Wrap(err, "count closed")
 		}
+
+	case CommentTypeConfidentiality:
+		act.OpType = ActionUnconfidentialIssue
+		act.Content = fmt.Sprintf("%d|%s", opts.Issue.Index, opts.Issue.Title)
 	}
 
 	err = db.Exec("UPDATE issue SET updated_unix = ? WHERE id = ?", db.NowFunc().Unix(), opts.Issue.ID).Error
@@ -243,7 +252,13 @@ func (s *CommentsStore) create(ctx context.Context, logger *logx.Logger, opts *C
 
 	// Only plain comments and closing or reopening are announced to watchers.
 	if act.OpType > 0 {
-		if err = newActionsStore(s.db).notifyWatchers(ctx, act); err != nil {
+		if opts.Issue.IsConfidential {
+			// Confidential events never reach watchers or participants who
+			// cannot read the issue.
+			if err = newIssuesStore(s.db).notifyConfidentialWatchers(ctx, act, opts.Repo, opts.Issue); err != nil {
+				logger.Error("Failed to notify confidential watchers", "error", err)
+			}
+		} else if err = newActionsStore(s.db).notifyWatchers(ctx, act); err != nil {
 			logger.Error("Failed to notify watchers", "error", err)
 		}
 		if err = s.mailParticipants(ctx, logger, comment, act.OpType, opts.Issue); err != nil {
@@ -428,14 +443,16 @@ func (s *CommentsStore) ListByIssueID(ctx context.Context, issueID, since int64)
 
 // ListByRepoID returns the comments of all issues of the repository with
 // given ID that are updated at or after given Unix time, oldest first, and
-// their attributes.
-func (s *CommentsStore) ListByRepoID(ctx context.Context, repoID, since int64) ([]*Comment, error) {
+// their attributes. Comments of confidential issues the viewer may not read
+// are excluded.
+func (s *CommentsStore) ListByRepoID(ctx context.Context, repoID, since, viewerID int64) ([]*Comment, error) {
 	db := s.db.WithContext(ctx).Select("comment.*").
 		Joins("INNER JOIN issue ON issue.id = comment.issue_id").
 		Where("issue.repo_id = ?", repoID)
 	if since > 0 {
 		db = db.Where("comment.updated_unix >= ?", since)
 	}
+	db = applyConfidentialVisibility(db, "issue", viewerID)
 	comments := make([]*Comment, 0, 10)
 	err := db.Order("comment.created_unix ASC").Order("comment.id ASC").Find(&comments).Error
 	if err != nil {

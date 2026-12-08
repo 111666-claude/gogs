@@ -191,6 +191,9 @@ export interface DashboardIssue {
   index: number;
   title: string;
   isClosed: boolean;
+  // confidential is true for security reports visible only to their reporter
+  // and repository writers. The server filters them out for other viewers.
+  confidential?: boolean;
   commentCount: number;
   labels: IssueLabel[];
   poster: { name: string; avatarURL: string };

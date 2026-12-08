@@ -20,9 +20,8 @@ func listIssueComments(c *apiContext) {
 	}
 
 	// comments,err:=db.GetCommentsByIssueIDSince(, since)
-	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, c.ParamInt64("index"))
-	if err != nil {
-		c.NotFoundOrError(err, "get issue by index")
+	issue, ok := getVisibleIssueByIndex(c, c.ParamInt64("index"))
+	if !ok {
 		return
 	}
 
@@ -50,7 +49,7 @@ func listRepoIssueComments(c *apiContext) {
 		}
 	}
 
-	comments, err := database.Handle.Comments().ListByRepoID(c.Request().Context(), c.Repo.Repository.ID, since.Unix())
+	comments, err := database.Handle.Comments().ListByRepoID(c.Request().Context(), c.Repo.Repository.ID, since.Unix(), c.UserID())
 	if err != nil {
 		c.Error(err, "get comments by repository ID")
 		return
@@ -68,9 +67,8 @@ type createIssueCommentRequest struct {
 }
 
 func createIssueComment(c *apiContext, form createIssueCommentRequest) {
-	issue, err := database.Handle.Issues().GetByIndex(c.Request().Context(), c.Repo.Repository.ID, c.ParamInt64("index"))
-	if err != nil {
-		c.NotFoundOrError(err, "get issue by index")
+	issue, ok := getVisibleIssueByIndex(c, c.ParamInt64("index"))
+	if !ok {
 		return
 	}
 
@@ -101,6 +99,10 @@ func editIssueComment(c *apiContext, form editIssueCommentRequest) {
 	}
 
 	if issue.RepoID != c.Repo.Repository.ID {
+		c.NotFound()
+		return
+	}
+	if !issue.CanViewConfidential(c.UserID(), c.Repo.IsWriter()) {
 		c.NotFound()
 		return
 	}
@@ -136,6 +138,10 @@ func deleteIssueComment(c *apiContext) {
 	}
 
 	if issue.RepoID != c.Repo.Repository.ID {
+		c.NotFound()
+		return
+	}
+	if !issue.CanViewConfidential(c.UserID(), c.Repo.IsWriter()) {
 		c.NotFound()
 		return
 	}
