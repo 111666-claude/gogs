@@ -6,6 +6,7 @@ All notable changes to Gogs are documented in this file.
 
 ### Added
 
+- An open milestone can preview the open issues that would move to a chosen successor milestone before the old milestone is closed. The preview lists the exact issue set, and confirming re-checks the issue states, write access to the repository and the preview version, so any change between preview and confirmation cancels the whole migration without moving a single issue. Comments, labels and assignees remain untouched, and a repeated confirmation produces no second round of milestone notifications.
 - Mermaid diagrams render in wiki pages, issues, comments and release notes, not only in Markdown files. [#8620](https://github.com/gogs/gogs/pull/8620)
 - Markdown supports GitHub alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]` and `> [!CAUTION]`) and footnotes. [#8519](https://github.com/gogs/gogs/pull/8519)
 - Headings in rendered Markdown have stable ids like GitHub's, e.g., `user-content-getting-started`, so links to sections also work in API output and outside the web interface. [#8519](https://github.com/gogs/gogs/pull/8519)

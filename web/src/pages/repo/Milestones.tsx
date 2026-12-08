@@ -27,6 +27,7 @@ import { toastError } from "@/lib/toast-error";
 import { useAppLinkClick } from "@/lib/use-app-link-click";
 import { cn } from "@/lib/utils";
 import { IssueTrackerLayout } from "@/pages/repo/Labels";
+import { MilestoneMigrationButton } from "@/pages/repo/MilestoneMigrationDialog";
 
 export interface RepoMilestonesSearch {
   state?: "closed";
@@ -232,6 +233,9 @@ function MilestoneRow({
             >
               {milestone.isClosed ? t("repo.milestones.open") : t("repo.milestones.close")}
             </Button>
+            {!milestone.isClosed ? (
+              <MilestoneMigrationButton owner={owner} name={name} milestone={milestone} onMigrated={afterRemoval} />
+            ) : null}
             <ConfirmButton
               size="sm"
               label={t("repo.issues.label_delete")}

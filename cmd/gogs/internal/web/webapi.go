@@ -342,6 +342,8 @@ func mountWebAPIRoutes(f *flamego.Flame) {
 					Patch(bindJSON(repoMilestoneRequest{}), patchRepoMilestone).
 					Delete(deleteRepoMilestone)
 				f.Combo("/closed").Put(putRepoMilestoneClosed).Delete(deleteRepoMilestoneClosed)
+				f.Get("/migration-preview", getRepoMilestoneMigrationPreview)
+				f.Post("/migrate", bindJSON(repoMilestoneMigrateRequest{}), postRepoMilestoneMigrate)
 			}, withRepoMilestone)
 			f.Group("/releases", func() {
 				f.Get("/new", getRepoNewRelease)

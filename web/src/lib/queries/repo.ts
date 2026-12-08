@@ -574,6 +574,56 @@ export function deleteRepoMilestone(owner: string, name: string, id: number) {
   return send("DELETE", repoURL(owner, name, `/milestones/${id}`));
 }
 
+export interface RepoMilestoneMigrationIssue {
+  issueID: number;
+  index: number;
+  title: string;
+}
+
+export interface RepoMilestoneMigrationRef {
+  id: number;
+  name: string;
+  isClosed: boolean;
+}
+
+export interface RepoMilestoneMigrationPreview {
+  oldMilestone: RepoMilestoneMigrationRef;
+  targetMilestone: RepoMilestoneMigrationRef;
+  // version is the optimistic-concurrency token the confirm must echo.
+  version: string;
+  items: RepoMilestoneMigrationIssue[];
+  openIssueCount: number;
+  closedIssueCount: number;
+}
+
+export interface RepoMilestoneMigrationResult {
+  oldMilestoneID: number;
+  targetMilestoneID: number;
+  movedCount: number;
+  issueIndexes: number[];
+}
+
+export interface RepoMilestoneMigrationConfirmRequest {
+  targetMilestoneID: number;
+  version: string;
+}
+
+export function fetchRepoMilestoneMigrationPreview(owner: string, name: string, id: number, targetMilestoneID: number) {
+  const params = new URLSearchParams({ targetMilestoneID: String(targetMilestoneID) });
+  return fetchJSON<RepoMilestoneMigrationPreview>(
+    repoURL(owner, name, `/milestones/${id}/migration-preview?${params.toString()}`),
+  );
+}
+
+export function migrateRepoMilestone(
+  owner: string,
+  name: string,
+  id: number,
+  body: RepoMilestoneMigrationConfirmRequest,
+) {
+  return submit<RepoMilestoneMigrationResult>("POST", repoURL(owner, name, `/milestones/${id}/migrate`), body);
+}
+
 export interface RepoIssue extends DashboardIssue {
   isUnread: boolean;
   milestone?: { id: number; name: string };
